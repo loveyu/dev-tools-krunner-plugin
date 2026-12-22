@@ -1,26 +1,62 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import type { JsonTreeNode } from '../tools/json/model';
 
 defineOptions({ name: 'JsonTreeNode' });
 
-const props = defineProps<{
-  readonly node: JsonTreeNode;
-}>();
+const DEFAULT_EXPAND_DEPTH = 2;
+
+const props = withDefaults(
+  defineProps<{
+    readonly node: JsonTreeNode;
+    readonly depth?: number;
+    readonly forceOpen?: boolean;
+  }>(),
+  {
+    depth: 0,
+    forceOpen: false,
+  },
+);
 
 const isBranch = computed<boolean>(() => props.node.type !== 'primitive');
+const expanded = ref<boolean>(props.forceOpen || props.depth < DEFAULT_EXPAND_DEPTH);
+
+watch(
+  () => props.forceOpen,
+  (force) => {
+    if (force) {
+      expanded.value = true;
+    } else {
+      expanded.value = props.depth < DEFAULT_EXPAND_DEPTH;
+    }
+  },
+);
+
+function handleToggle(event: Event): void {
+  const details = event.currentTarget;
+  if (details instanceof HTMLDetailsElement) {
+    expanded.value = details.open;
+  }
+}
 </script>
 
 <template>
   <li class="json-node">
-    <details v-if="isBranch" class="json-node__branch" open>
+    <details v-if="isBranch" class="json-node__branch" :open="expanded" @toggle="handleToggle">
       <summary>
         <span class="json-node__key">{{ node.key }}</span>
         <span class="json-node__preview">{{ node.preview }}</span>
       </summary>
-      <ul class="json-node__children">
-        <JsonTreeNode v-for="child in node.children" :key="child.id" :node="child" />
+      <!-- 懒渲染子节点，避免 1-2 MiB 大 JSON 一次性挂载数万个 DOM 节点造成卡顿。 -->
+      <ul v-if="expanded" class="json-node__children">
+        <JsonTreeNode
+          v-for="child in node.children"
+          :key="child.id"
+          :depth="depth + 1"
+          :force-open="forceOpen"
+          :node="child"
+        />
       </ul>
     </details>
     <div v-else class="json-node__leaf">

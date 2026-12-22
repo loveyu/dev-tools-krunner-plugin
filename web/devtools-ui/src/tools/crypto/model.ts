@@ -21,16 +21,22 @@ export function decryptText(
   passphrase: string,
 ): string {
   validateInputs(ciphertext, passphrase);
-  const normalizedCiphertext = ciphertext.trim();
+  // 剥离 OpenSSL `-base64` 导出的 64 列换行和空白，兼容多行密文粘贴。
+  const normalizedCiphertext = ciphertext.replaceAll(/\s+/gu, '');
   if (!normalizedCiphertext.startsWith('U2FsdGVkX1')) {
     throw new Error('crypto.errors.saltedCiphertextRequired');
   }
   try {
-    return cipherFor(algorithm)
+    const plaintext = cipherFor(algorithm)
       .decrypt(normalizedCiphertext, passphrase)
       .toString(CryptoJS.enc.Utf8);
+    // validateInputs 已禁止加密空明文；CryptoJS 对错口令常静默返回空串，必须显式报错。
+    if (plaintext === '') {
+      throw new Error('crypto.errors.decryptFailed');
+    }
+    return plaintext;
   } catch (error) {
-    throw new Error(error instanceof Error ? error.message : 'crypto.errors.decryptFailed', {
+    throw new Error('crypto.errors.decryptFailed', {
       cause: error,
     });
   }

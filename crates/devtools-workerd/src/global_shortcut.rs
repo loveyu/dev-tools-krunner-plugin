@@ -1,8 +1,7 @@
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::HotKeyState;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::sync::Arc;
 use tao::event_loop::EventLoopProxy;
 
 use crate::{platform, UserEvent};
@@ -10,42 +9,19 @@ use devtools_core::Settings;
 
 const NO_HOTKEY: u32 = u32::MAX;
 
-/// 提交给快捷键 worker 线程的命令。
-enum ShortcutCommand {
-    Apply {
-        settings: Settings,
-        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
-    },
-    Shutdown,
-}
-
-/// 平台后端持有裸指针句柄（X11 Display / Win32 句柄），默认不跨线程。
-/// 这里把后端整体移交给专职 worker 线程、此后只在该线程访问，move 一次
-/// 即弃用原线程引用，符合独占所有权跨线程转移的安全前提。
-struct SendShortcutBackend(platform::GlobalShortcutBackend);
-
-unsafe impl Send for SendShortcutBackend {}
-
-impl std::ops::Deref for SendShortcutBackend {
-    type Target = platform::GlobalShortcutBackend;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for SendShortcutBackend {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-/// 跨平台全局快捷键管理器；Wayland 通过 XDG GlobalShortcuts portal 注册。
+/// 跨平台全局快捷键管理器。
 ///
-/// 注册在专职线程执行：portal 绑定可能弹出系统授权对话框并长时间等待用户
-/// 响应（上限 60s），绝不能阻塞事件循环线程，否则整个 UI 冻结。
+/// - Linux Wayland：通过 `PortalShortcutBackend` 异步派发到其专用 Tokio 线程，
+///   避免 KDE 首次绑定授权弹窗（最长 60s）阻塞主事件循环。
+/// - Windows / Linux X11：保留 `GlobalHotKeyManager` 在事件循环主线程同步调用，
+///   严格遵守 Win32/X11 线程亲和性，不使用 `unsafe impl Send`。
 pub struct ShortcutManager {
-    sender: mpsc::Sender<ShortcutCommand>,
+    backend: platform::GlobalShortcutBackend,
+    /// `None` 表示异步绑定在途或上次操作失败，此时不允许用空集合短路，
+    /// 防止“修改失败后关闭快捷键”命中 `[] == []` 残留幽灵快捷键。
+    registered: Option<Vec<HotKey>>,
+    launcher_id: Arc<AtomicU32>,
+    quick_input_id: Arc<AtomicU32>,
 }
 
 impl ShortcutManager {
@@ -57,13 +33,11 @@ impl ShortcutManager {
     }
 
     pub fn new(proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
-        // 事件 id 到动作的映射槽位；由后端事件回调与 worker 线程共享，
-        // 生命周期跟随闭包与线程，无需保存在句柄上。
         let launcher_id = Arc::new(AtomicU32::new(NO_HOTKEY));
         let quick_input_id = Arc::new(AtomicU32::new(NO_HOTKEY));
         let event_launcher_id = Arc::clone(&launcher_id);
         let event_quick_input_id = Arc::clone(&quick_input_id);
-        let manager = SendShortcutBackend(platform::GlobalShortcutBackend::new(move |event| {
+        let backend = platform::GlobalShortcutBackend::new(move |event| {
             if event.state() == HotKeyState::Pressed {
                 if event.id() == event_launcher_id.load(Ordering::Acquire) {
                     let _ = proxy.send_event(UserEvent::OpenLauncher);
@@ -71,34 +45,13 @@ impl ShortcutManager {
                     let _ = proxy.send_event(UserEvent::OpenQuickInput);
                 }
             }
-        })?);
-        let (sender, receiver) = mpsc::channel::<ShortcutCommand>();
-        let worker_launcher_id = Arc::clone(&launcher_id);
-        let worker_quick_input_id = Arc::clone(&quick_input_id);
-        thread::spawn(move || {
-            // 闭包按字段精确捕获：直接写 manager.0 会把未包装的平台后端当作
-            // 捕获物、绕过 SendShortcutBackend 的 Send 声明，因此统一经
-            // DerefMut 访问（&mut *manager 保证捕获整个包装）。
-            // registered 缓存与后端一起归 worker 线程独占，命令天然串行。
-            let mut manager = manager;
-            let mut registered = Vec::new();
-            while let Ok(command) = receiver.recv() {
-                match command {
-                    ShortcutCommand::Apply { settings, on_done } => {
-                        let result = apply_registration(
-                            &mut manager,
-                            &mut registered,
-                            &worker_launcher_id,
-                            &worker_quick_input_id,
-                            &settings,
-                        );
-                        on_done(result);
-                    }
-                    ShortcutCommand::Shutdown => break,
-                }
-            }
-        });
-        Ok(Self { sender })
+        })?;
+        Ok(Self {
+            backend,
+            registered: Some(Vec::new()),
+            launcher_id,
+            quick_input_id,
+        })
     }
 
     /// 校验设置中的快捷键定义；不触碰注册后端，可在事件循环线程同步调用。
@@ -106,25 +59,81 @@ impl ShortcutManager {
         validate_hotkeys(settings).map(|_| ())
     }
 
-    /// 排队一次注册并立即返回；结果经 on_done 回调（通常转发为用户事件）。
+    /// 重启或退出前主动注销当前所有全局快捷键，避免 Windows 重启竞态导致新进程抢占失败。
+    pub fn unregister_all(&mut self) {
+        self.registered = None;
+        self.launcher_id.store(NO_HOTKEY, Ordering::Release);
+        self.quick_input_id.store(NO_HOTKEY, Ordering::Release);
+        let _ = self.backend.replace(&[]);
+    }
+
+    /// 发起一次快捷键更新；结果统一经 `on_done` 回调返回。
     pub fn apply_async(
-        &self,
+        &mut self,
         settings: Settings,
         on_done: impl FnOnce(Result<(), String>) + Send + 'static,
     ) -> Result<(), String> {
-        self.sender
-            .send(ShortcutCommand::Apply {
-                settings,
-                on_done: Box::new(on_done),
-            })
-            .map_err(|_| "global shortcut worker is unavailable".to_owned())
+        let (launcher, quick_input) = validate_hotkeys(&settings)?;
+        let next = [launcher, quick_input]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if should_short_circuit_registered(self.registered.as_deref(), &next) {
+            on_done(Ok(()));
+            return Ok(());
+        }
+
+        if self.backend.is_async() {
+            // 置为未知态，防止在途/失败期间被后续空集合错误短路；
+            // 原子 ID 与最终已注册集合均由主循环在确认最新代次后经 `record_outcome` 统一提交。
+            self.registered = None;
+            self.backend.replace_async(next, Box::new(on_done))
+        } else {
+            let result = self.backend.replace(&next);
+            match &result {
+                Ok(()) => {
+                    self.launcher_id.store(
+                        launcher.map_or(NO_HOTKEY, |value| value.id()),
+                        Ordering::Release,
+                    );
+                    self.quick_input_id.store(
+                        quick_input.map_or(NO_HOTKEY, |value| value.id()),
+                        Ordering::Release,
+                    );
+                    self.registered = Some(next);
+                }
+                Err(_) => {
+                    self.registered = None;
+                }
+            }
+            on_done(result);
+            Ok(())
+        }
+    }
+
+    /// 在主事件循环中同步最新已确认的快捷键状态与事件分发 ID；
+    /// 失败时将缓存置为 `None`，确保下次关闭或重绑强制调用底层后端。
+    pub fn record_outcome(&mut self, settings: &Settings, succeeded: bool) {
+        if !succeeded {
+            self.registered = None;
+            return;
+        }
+        if let Ok((launcher, quick_input)) = validate_hotkeys(settings) {
+            self.launcher_id.store(
+                launcher.map_or(NO_HOTKEY, |value| value.id()),
+                Ordering::Release,
+            );
+            self.quick_input_id.store(
+                quick_input.map_or(NO_HOTKEY, |value| value.id()),
+                Ordering::Release,
+            );
+            self.registered = Some([launcher, quick_input].into_iter().flatten().collect());
+        }
     }
 }
 
-impl Drop for ShortcutManager {
-    fn drop(&mut self) {
-        let _ = self.sender.send(ShortcutCommand::Shutdown);
-    }
+fn should_short_circuit_registered(registered: Option<&[HotKey]>, next: &[HotKey]) -> bool {
+    registered == Some(next)
 }
 
 /// 校验快捷键定义并返回解析结果；与注册解耦以便事件循环线程提前反馈输入错误。
@@ -141,47 +150,6 @@ fn validate_hotkeys(settings: &Settings) -> Result<(Option<HotKey>, Option<HotKe
         return Err("launcher and quick input shortcuts must be different".to_owned());
     }
     Ok((launcher, quick_input))
-}
-
-/// 在 worker 线程内执行注册并提交缓存。
-fn apply_registration(
-    manager: &mut platform::GlobalShortcutBackend,
-    registered: &mut Vec<HotKey>,
-    launcher_id: &AtomicU32,
-    quick_input_id: &AtomicU32,
-    settings: &Settings,
-) -> Result<(), String> {
-    let (launcher, quick_input) = validate_hotkeys(settings)?;
-    let next = [launcher, quick_input]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if next == *registered {
-        return Ok(());
-    }
-
-    match manager.replace(&next) {
-        Ok(()) => {
-            launcher_id.store(
-                launcher.map_or(NO_HOTKEY, |value| value.id()),
-                Ordering::Release,
-            );
-            quick_input_id.store(
-                quick_input.map_or(NO_HOTKEY, |value| value.id()),
-                Ordering::Release,
-            );
-            *registered = next;
-            Ok(())
-        }
-        Err(error) => {
-            // replace 失败（如 portal 等待超时）后，portal 线程可能迟到完成
-            // 绑定，留下仍占用系统快捷键的幽灵会话——期间 UI 显示禁用但
-            // 快捷键实际可用。清空已注册缓存，确保下一次 apply（含回滚）
-            // 不走同值短路、强制 replace 重建会话，把幽灵会话收敛掉。
-            registered.clear();
-            Err(error)
-        }
-    }
 }
 
 fn parse_shortcut(value: &str) -> Result<HotKey, String> {
@@ -228,10 +196,18 @@ mod tests {
     #[test]
     fn validates_distinct_shortcuts() {
         assert!(validate_hotkeys(&settings_with("Ctrl+Alt+Space", "Ctrl+Alt+KeyI")).is_ok());
-        // 两个开关指向同一组合必须拒绝。
         assert!(validate_hotkeys(&settings_with("Ctrl+Alt+Space", "Ctrl+Alt+Space")).is_err());
-        // 非法键名或裸键（无修饰键）拒绝。
         assert!(validate_hotkeys(&settings_with("not-a-key", "Ctrl+Alt+KeyI")).is_err());
         assert!(validate_hotkeys(&settings_with("Space", "Ctrl+Alt+KeyI")).is_err());
+    }
+
+    #[test]
+    fn unknown_registered_state_never_short_circuits_empty_disable() {
+        let hotkey = parse_shortcut("Ctrl+Alt+Space").expect("合法快捷键");
+        assert!(should_short_circuit_registered(Some(&[]), &[]));
+        assert!(should_short_circuit_registered(Some(&[hotkey]), &[hotkey]));
+        // 失败或异步在途导致缓存置为 None 后，关闭快捷键（[]）不得短路。
+        assert!(!should_short_circuit_registered(None, &[]));
+        assert!(!should_short_circuit_registered(None, &[hotkey]));
     }
 }

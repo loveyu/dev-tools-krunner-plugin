@@ -3,12 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NSpin, NTag, useMessage } from 'naive-ui';
 
 import { useI18n } from '../i18n/runtime';
-import { postRequest } from '../ipc/bridge';
+import { copyText } from '../ipc/clipboard';
 import {
   MetadataCancelledError,
   pickAndReadMetadata,
   readImageMetadata,
 } from '../ipc/native-metadata';
+import { downloadBlob } from '../tools/media/download';
 import { firstImageFile, prepareImage } from '../tools/media/image';
 import type { MetadataCapabilities, MetadataDocument } from '../tools/metadata/types';
 
@@ -17,14 +18,23 @@ defineOptions({ name: 'MetadataView' });
 defineProps<{ readonly capabilities: MetadataCapabilities }>();
 const { t } = useI18n();
 const message = useMessage();
-const document = ref<MetadataDocument | null>(null);
+const metadataDocument = ref<MetadataDocument | null>(null);
 const search = ref('');
 const loading = ref(false);
 const error = ref<string | null>(null);
+let requestSequence = 0;
+
+const backendLabel = computed(() => {
+  if (metadataDocument.value === null) return '';
+  return metadataDocument.value.backend === 'external'
+    ? t('settings.metadata.external')
+    : t('settings.metadata.builtin');
+});
+
 const groups = computed(() => {
   const query = search.value.trim().toLocaleLowerCase();
   const grouped = new Map<string, { readonly name: string; readonly value: string }[]>();
-  for (const field of document.value?.fields ?? []) {
+  for (const field of metadataDocument.value?.fields ?? []) {
     if (
       query !== '' &&
       !`${field.group}\n${field.name}\n${field.value}`.toLocaleLowerCase().includes(query)
@@ -46,16 +56,24 @@ onBeforeUnmount(() => {
 });
 
 async function chooseFile(): Promise<void> {
+  if (loading.value) return;
+  const sequence = (requestSequence += 1);
   loading.value = true;
   error.value = null;
   try {
-    document.value = await pickAndReadMetadata();
+    const result = await pickAndReadMetadata();
+    if (sequence !== requestSequence) return;
+    metadataDocument.value = result;
+    search.value = '';
   } catch (caught) {
+    if (sequence !== requestSequence) return;
     // 取消选择文件不是错误，静默返回。
     if (caught instanceof MetadataCancelledError) return;
     error.value = t(caught instanceof Error ? caught.message : String(caught));
   } finally {
-    loading.value = false;
+    if (sequence === requestSequence) {
+      loading.value = false;
+    }
   }
 }
 
@@ -68,19 +86,27 @@ function handlePaste(event: ClipboardEvent): void {
 }
 
 async function readPastedImage(image: File): Promise<void> {
+  const sequence = (requestSequence += 1);
   loading.value = true;
   error.value = null;
   try {
-    document.value = await readImageMetadata(await prepareImage(image));
+    const prepared = await prepareImage(image);
+    const result = await readImageMetadata(prepared);
+    if (sequence !== requestSequence) return;
+    metadataDocument.value = result;
+    search.value = '';
   } catch (caught) {
+    if (sequence !== requestSequence) return;
     error.value = t(caught instanceof Error ? caught.message : String(caught));
   } finally {
-    loading.value = false;
+    if (sequence === requestSequence) {
+      loading.value = false;
+    }
   }
 }
 
-function copy(value: string): void {
-  if (postRequest({ type: 'clipboardWrite', text: value })) {
+async function copy(value: string): Promise<void> {
+  if (await copyText(value)) {
     message.success(t('metadata.messages.copied'));
   } else {
     message.error(t('ui.clipboardIpcIsUnavailable'));
@@ -88,7 +114,19 @@ function copy(value: string): void {
 }
 
 function copyJson(): void {
-  if (document.value !== null) copy(JSON.stringify(document.value, null, 2));
+  if (metadataDocument.value !== null) {
+    void copy(JSON.stringify(metadataDocument.value, null, 2));
+  }
+}
+
+function exportJson(): void {
+  if (metadataDocument.value === null) return;
+  const baseName = metadataDocument.value.fileName.replace(/\.[^./\\]+$/u, '') || 'metadata';
+  const blob = new Blob([JSON.stringify(metadataDocument.value, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  downloadBlob(blob, `${baseName}.metadata.json`);
+  message.success(t('metadata.messages.exported'));
 }
 </script>
 
@@ -112,39 +150,51 @@ function copyJson(): void {
       {{ t('metadata.capabilities.external') }}:
       {{ capabilities.externalVersion ?? t('metadata.capabilities.notInstalled') }}
     </NAlert>
-    <NAlert v-if="error !== null" type="error">{{ error }}</NAlert>
+    <NAlert v-if="error !== null" closable type="error" @close="error = null">{{ error }}</NAlert>
 
-    <NSpin :show="loading">
-      <template v-if="document !== null">
-        <div class="metadata-view__toolbar">
-          <NSpace align="center">
-            <strong>{{ document.fileName }}</strong>
-            <NTag :bordered="false">{{ document.backend }}</NTag>
-            <NTag :bordered="false">{{ document.fields.length }}</NTag>
-          </NSpace>
-          <NSpace>
-            <NInput v-model:value="search" clearable :placeholder="t('metadata.fields.search')" />
-            <NButton @click="copyJson">{{ t('metadata.actions.copyJson') }}</NButton>
-          </NSpace>
-        </div>
+    <section class="metadata-view__body">
+      <NSpin :show="loading">
+        <template v-if="metadataDocument !== null">
+          <div class="metadata-view__toolbar">
+            <NSpace align="center">
+              <strong>{{ metadataDocument.fileName }}</strong>
+              <NTag :bordered="false">{{ backendLabel }}</NTag>
+              <NTag :bordered="false">{{ metadataDocument.fields.length }}</NTag>
+            </NSpace>
+            <NSpace>
+              <NInput v-model:value="search" clearable :placeholder="t('metadata.fields.search')" />
+              <NButton @click="copyJson">{{ t('metadata.actions.copyJson') }}</NButton>
+              <NButton type="primary" secondary @click="exportJson">
+                {{ t('metadata.actions.exportJson') }}
+              </NButton>
+            </NSpace>
+          </div>
 
-        <div v-if="groups.length > 0" class="metadata-view__groups">
-          <NCard v-for="group in groups" :key="group.name" :title="group.name" size="small">
-            <dl>
-              <template v-for="field in group.fields" :key="`${group.name}:${field.name}`">
-                <dt>{{ field.name }}</dt>
-                <dd>
-                  <code>{{ field.value }}</code>
-                  <NButton text size="tiny" @click="copy(field.value)">{{ t('ui.copy') }}</NButton>
-                </dd>
-              </template>
-            </dl>
-          </NCard>
+          <div v-if="groups.length > 0" class="metadata-view__groups">
+            <NCard v-for="group in groups" :key="group.name" :title="group.name" size="small">
+              <dl>
+                <template
+                  v-for="(field, index) in group.fields"
+                  :key="`${group.name}:${field.name}:${String(index)}`"
+                >
+                  <dt>{{ field.name }}</dt>
+                  <dd>
+                    <code>{{ field.value }}</code>
+                    <NButton text size="tiny" @click="copy(field.value)">{{
+                      t('ui.copy')
+                    }}</NButton>
+                  </dd>
+                </template>
+              </dl>
+            </NCard>
+          </div>
+          <NEmpty v-else :description="t('metadata.empty.noMatches')" />
+        </template>
+        <div v-else class="metadata-view__empty">
+          <NEmpty :description="t('metadata.empty.chooseMedia')" />
         </div>
-        <NEmpty v-else :description="t('metadata.empty.noMatches')" />
-      </template>
-      <NEmpty v-else :description="t('metadata.empty.chooseMedia')" />
-    </NSpin>
+      </NSpin>
+    </section>
 
     <footer class="open-source-attribution">
       <span>{{ t('metadata.opensource.uses') }}</span>
@@ -157,13 +207,31 @@ function copyJson(): void {
 
 <style scoped lang="scss">
 .metadata-view {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--page-gap);
   height: var(--app-viewport-height);
   min-height: 0;
   overflow: auto;
   padding: var(--page-padding);
   padding-inline: max(var(--page-padding), calc((100% - 74rem) / 2));
+
+  > header,
+  > :deep(.n-alert),
+  > footer {
+    flex: 0 0 auto;
+  }
+
+  &__body {
+    flex: 1 0 auto;
+    min-height: 0;
+  }
+
+  &__empty {
+    display: grid;
+    min-height: 16rem;
+    place-items: center;
+  }
 
   header,
   &__toolbar {

@@ -1,0 +1,130 @@
+window.devtools-quick-input,
+window.devtools-quick-input.background {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+window.devtools-quick-input decoration {
+    border-radius: 12px;
+    border: none;
+    background-color: transparent;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.14);
+    margin: 12px;
+}
+
+window.devtools-quick-input.solid-csd decoration {
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
+}
+
+window.devtools-quick-input .devtools-quick-input-titlebar,
+window.devtools-quick-input .titlebar {
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}
+
+.devtools-quick-input-card {
+    border-radius: 12px;
+    border-style: solid;
+    border-width: 1px;
+}
+
+.devtools-qi-light .devtools-quick-input-card {
+    background-color: #ffffff;
+    border-color: rgba(15, 23, 42, 0.16);
+}
+
+.devtools-qi-dark .devtools-quick-input-card {
+    background-color: #1f222a;
+    border-color: rgba(255, 255, 255, 0.14);
+}
+
+.devtools-quick-input-scroll,
+.devtools-quick-input-scroll viewport,
+.devtools-quick-input-view,
+.devtools-quick-input-view text {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+.devtools-quick-input-view,
+.devtools-quick-input-view text {
+    font-family: "Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif;
+    font-size: 15px;
+}
+
+.devtools-qi-light .devtools-quick-input-view,
+.devtools-qi-light .devtools-quick-input-view text {
+    color: #18181b;
+    caret-color: #2563eb;
+}
+
+.devtools-qi-dark .devtools-quick-input-view,
+.devtools-qi-dark .devtools-quick-input-view text {
+    color: #f4f4f5;
+    caret-color: #38bdf8;
+}
+
+.devtools-quick-input-view text selection {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+
+.devtools-quick-input-placeholder {
+    font-family: "Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif;
+    font-size: 15px;
+}
+
+.devtools-qi-light .devtools-quick-input-placeholder {
+    color: rgba(24, 24, 27, 0.38);
+}
+
+.devtools-qi-dark .devtools-quick-input-placeholder {
+    color: rgba(244, 244, 245, 0.36);
+}
+
+.devtools-quick-input-footer-wrap {
+    background-color: transparent;
+}
+
+.devtools-quick-input-footer {
+    border-top-style: solid;
+    border-top-width: 1px;
+    border-bottom-left-radius: 11px;
+    border-bottom-right-radius: 11px;
+    padding: 5px 16px 6px 16px;
+}
+
+.devtools-qi-light .devtools-quick-input-footer {
+    background-color: #f8fafc;
+    border-top-color: rgba(15, 23, 42, 0.07);
+}
+
+.devtools-qi-dark .devtools-quick-input-footer {
+    background-color: #181a21;
+    border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+.devtools-quick-input-hint {
+    font-family: "Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif;
+    font-size: 11px;
+}
+
+.devtools-qi-light .devtools-quick-input-hint {
+    color: rgba(71, 85, 105, 0.82);
+}
+
+.devtools-qi-dark .devtools-quick-input-hint {
+    color: rgba(148, 163, 184, 0.82);
+}

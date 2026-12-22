@@ -20,9 +20,15 @@ export type Settings = {
   readonly quickInputShortcut: string;
   readonly quickInputWidth: number;
   readonly quickInputHeight: number;
+  readonly quickInputIm: string;
   readonly theme: ThemeMode;
   readonly language: LanguageMode;
   readonly metadataBackend: MetadataBackend;
+};
+
+export type InputMethodOption = {
+  readonly id: string;
+  readonly label: string;
 };
 
 export type InitialState = {
@@ -32,6 +38,7 @@ export type InitialState = {
   readonly converterCapabilities: ConverterCapabilities;
   readonly mediaCapabilities: MediaCapabilities;
   readonly metadataCapabilities: MetadataCapabilities;
+  readonly inputMethods: readonly InputMethodOption[];
 };
 
 export type WebRequest =
@@ -88,6 +95,7 @@ export type MediaProcessResultDetail = {
 export type SettingsDetail = {
   readonly settings: Settings;
   readonly error: string | null;
+  readonly inputMethods?: readonly InputMethodOption[];
 };
 
 export type MetadataProcessResultDetail = {

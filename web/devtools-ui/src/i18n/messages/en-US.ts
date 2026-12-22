@@ -54,7 +54,6 @@ export const english: Record<string, string> = {
   'ui.compressionSettings': 'Compression settings',
   'ui.outputFormat': 'Output format',
   'ui.quality': 'Quality',
-  'ui.notApplicableToPng': 'Not applicable to PNG',
   'ui.maximumWidth': 'Maximum width',
   'ui.maximumHeight': 'Maximum height',
   'ui.fitsWithinTheseBoundsWithoutUpscalingMaximumSideIsSize':
@@ -122,7 +121,6 @@ export const english: Record<string, string> = {
   'ui.setTheContentAndClickGenerate': 'Set the content and click Generate',
   'ui.qrCode': 'QR Code',
   'ui.recognizedContentCopied': 'Recognized content copied',
-  'ui.dataConversionGuide': 'Data conversion guide',
   'ui.conversionsRunLocallyInTheWebviewWhenPossibleSystemCapabilities':
     'Conversions run locally in the WebView when possible; system capabilities use a restricted Rust bridge',
   'ui.source': 'Source',
@@ -134,16 +132,12 @@ export const english: Record<string, string> = {
   'ui.convert': 'Convert',
   'ui.thisFormatPairCannotBeSwapped': 'This format pair cannot be swapped',
   'ui.conversionResultCopied': 'Conversion result copied',
-  'ui.requiresPhpCli': 'Requires PHP CLI',
   'ui.phpCliIsNotInstalled': 'PHP CLI is not installed',
   'ui.openToolsFromLauncherOrKrunner':
     'Open tools from the DevTools launcher or KRunner, or use the tray icon.',
   'ui.tesseractOcrIsUnavailableOnThisSystem': 'Tesseract OCR is unavailable on this system',
   'ui.zbarBarcodeRecognitionIsUnavailableOnThisSystem':
     'ZBar barcode recognition is unavailable on this system',
-  'ui.ocrSupportIsMissingOnDebian13Install': 'OCR support is missing. On Debian 13, install:',
-  'ui.barcodeRecognitionIsMissingOnDebian13InstallZbarTools':
-    'Barcode recognition is missing. On Debian 13, install zbar-tools. Generation remains available.',
   'ui.imageToRecognize2': 'Image to recognize',
   'ui.theCanvasIsNotReady': 'The canvas is not ready',
   'ui.unableToExportPng': 'Unable to export PNG',
@@ -159,12 +153,7 @@ export const english: Record<string, string> = {
   'ui.theImageMustNotExceed10Mib': 'The image must not exceed 10 MiB',
   'ui.theImageMustNotExceed25Mib': 'The image must not exceed 25 MiB',
   'ui.imageDimensionsMustBePositive': 'Image dimensions must be positive',
-  'ui.thisWebviewCannotCreateAnImageCanvas': 'This WebView cannot create an image canvas',
-  'ui.theWebviewCannotDecodeThisImage': 'The WebView cannot decode this image',
-  'ui.imageEncodingFailedTryReducingTheOutputDimensions':
-    'Image encoding failed; try reducing the output dimensions',
   'ui.theEditorReturnedInvalidImageData': 'The editor returned invalid image data',
-  'ui.lossless': 'Lossless',
   'ui.originalImagePreview': 'Original image preview',
   'ui.compressedImagePreview': 'Compressed image preview',
   'ui.percentageSmaller': '{percentage}% smaller',
@@ -193,7 +182,10 @@ export const english: Record<string, string> = {
     '↑↓ Select · Enter Open · Esc Close. Direct JSON input is detected automatically.',
   'settings.quickInput.title': 'Native quick input',
   'settings.quickInput.description':
-    "Open a native input box on the pointer's display; Enter copies to the clipboard and closes it, with history saved as JSONL. Off by default.",
+    "Open a native input box on the pointer's display; Enter copies and closes, Shift+Enter inserts a newline, with history saved as JSONL. Off by default.",
+  'settings.quickInput.imLabel': 'Input method on open',
+  'settings.quickInput.imNone': 'Do not switch',
+  'settings.quickInput.imAuto': 'Auto-activate input method',
   'common.width': 'Width',
   'common.height': 'Height',
   'watermark.title': 'Image Watermark',
@@ -209,7 +201,6 @@ export const english: Record<string, string> = {
   'watermark.tabs.layout': 'Layout',
   'watermark.tabs.saving': 'Saving',
   'watermark.editor.title': 'Edit text',
-  'watermark.editor.templateLabel': 'Time format',
   'watermark.editor.templateHint':
     'Insert {Y} {M} {D} {h} {m} {s} placeholders; they expand to the current time when rendered',
   'watermark.style.opacity': 'Opacity',
@@ -244,8 +235,6 @@ export const english: Record<string, string> = {
   'watermark.errors.noWatermarkImage': 'Choose a watermark image first',
   'watermark.errors.missingSourceOrContent':
     'Choose a source image and enter or select watermark content first',
-  'watermark.errors.outputFormatUnavailable':
-    'The selected output format is unsupported in this WebView; use PNG instead',
   'watermark.defaults.line1': 'For preview only',
   'watermark.defaults.line2': 'Any other use is invalid',
   'watermark.empty.chooseDropOrPaste': 'Click, drop, or paste a source image',
@@ -360,5 +349,30 @@ export const english: Record<string, string> = {
   'crypto.errors.emptyPassphrase': 'Passphrase must not be empty',
   'watermark.errors.invalidDimensions': 'Watermark dimensions must be positive',
   'watermark.errors.invalidLayout': 'Watermark layout values must be finite',
+  'watermark.actions.reset': 'Reset defaults',
   'ui.invalidJsonPayload': 'The received JSON payload is invalid and cannot be parsed',
+  'common.back': 'Back',
+  'metadata.actions.exportJson': 'Export JSON',
+  'metadata.messages.exported': 'Metadata JSON exported',
+  'ocr.fields.showBoxes': 'Show boxes',
+  'ocr.messages.wordCopied': 'Selected word copied',
+  'ocr.missingHint':
+    'Tesseract OCR is missing. Install tesseract and language packs to enable recognition.',
+  'barcode.missingHint':
+    'ZBar (zbarimg) is missing. Install zbar to enable scanning; generation still works locally.',
+  'barcode.fields.scaleLabel': 'Scale',
+  'barcode.actions.copyPng': 'Copy PNG',
+  'barcode.actions.openLink': 'Open link',
+  'barcode.messages.pngCopied': 'Barcode PNG copied',
+  'barcode.errors.textTooLong': 'Barcode text exceeds the limit (max {max} bytes/chars)',
+  'barcode.errors.ean13CheckDigit': 'Invalid EAN-13 check digit',
+  'barcode.errors.code39Charset':
+    'Code 39 supports only uppercase letters, digits, and - . space $ / + %',
+  'imageCompression.pngLosslessLabel': 'PNG (Lossless)',
+  'imageCompression.qualityNotApplicable': 'Quality (Not applicable to PNG)',
+  'imageCompression.compareSliderAria': 'Comparison divider position',
+  'convert.labelRequiresPhp': '{label} (Requires PHP CLI)',
+  'convert.errors.tableUnsupportedInput':
+    'CSV/TSV export requires an object or an array of objects',
+  'settings.errors.ipcUnavailable': 'Settings IPC is unavailable in this environment',
 };

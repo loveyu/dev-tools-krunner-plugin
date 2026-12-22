@@ -5,7 +5,7 @@ on:
     types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,6 +43,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Test Rust workspace
+        run: cargo test --workspace --locked
+
       - name: Build release workspace
         run: cargo build --release --workspace --locked
 
@@ -58,10 +61,29 @@ jobs:
           cp assets/org.loveyu.DevTools.svg dist/assets/
           cp install.sh dist/
           tar -C dist -czf devtools-runner-x86_64-linux-gnu.tar.gz .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: devtools-runner-x86_64-linux-gnu
+          path: devtools-runner-x86_64-linux-gnu.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: devtools-runner-x86_64-linux-gnu
+
       - name: Upload to release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload ${{ github.event.release.tag_name }} \
+          gh release upload "$TAG_NAME" \
             devtools-runner-x86_64-linux-gnu.tar.gz \
             --clobber

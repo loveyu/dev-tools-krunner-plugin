@@ -19,7 +19,13 @@ import {
 } from './i18n/runtime';
 import { postRequest } from './ipc/bridge';
 import { setEffectiveTheme } from './theme/runtime';
-import type { OpenConvertDetail, OpenJsonDetail, Settings, SettingsDetail } from './ipc/types';
+import type {
+  InputMethodOption,
+  OpenConvertDetail,
+  OpenJsonDetail,
+  Settings,
+  SettingsDetail,
+} from './ipc/types';
 import type { FormatId } from './tools/converter/types';
 import type { LauncherAction, LauncherToolId } from './tools/launcher/model';
 import BarcodeStudioView from './views/BarcodeStudioView.vue';
@@ -64,6 +70,7 @@ const initialState = nativeInitialState ?? {
     quickInputShortcut: 'Ctrl+Alt+KeyI',
     quickInputWidth: 560,
     quickInputHeight: 56,
+    quickInputIm: '',
     theme: 'system',
     language: 'system',
     metadataBackend: 'builtin',
@@ -79,8 +86,10 @@ const initialState = nativeInitialState ?? {
     externalAvailable: false,
     externalVersion: null,
   },
+  inputMethods: [],
 };
 const settings = ref<Settings>(initialState.settings);
+const inputMethods = ref<readonly InputMethodOption[]>(initialState.inputMethods);
 const systemLocale = ref(
   initialSystemLocale(nativeInitialState?.systemLocale, navigator.languages),
 );
@@ -98,6 +107,7 @@ const naiveLocale = computed(() => {
 });
 const view = ref<View>('idle');
 const previousView = ref<View>('idle');
+const hasOpenedJson = ref<boolean>(false);
 const jsonPayload = ref<string>('');
 const convertPayload = ref<string>('');
 const convertSourceHint = ref<FormatId | null>(null);
@@ -105,6 +115,9 @@ const convertActivation = ref<number>(0);
 const convertCanGoBack = ref<boolean>(false);
 const settingsError = ref<string | null>(null);
 const launcherActivation = ref(0);
+const keepJsonMounted = computed(
+  () => hasOpenedJson.value && (view.value === 'json' || view.value === 'convert'),
+);
 
 watch(
   () => settings.value.theme,
@@ -128,11 +141,14 @@ function handleOpenJson(event: Event): void {
     return;
   }
   jsonPayload.value = event.detail.payload;
+  hasOpenedJson.value = true;
   view.value = 'json';
 }
 
 function handleOpenSettings(): void {
-  previousView.value = view.value;
+  if (view.value !== 'settings') {
+    previousView.value = view.value;
+  }
   view.value = 'settings';
   postRequest({ type: 'settingsGet' });
 }
@@ -221,11 +237,42 @@ function handleSettings(event: Event): void {
   }
   settings.value = event.detail.settings;
   settingsError.value = event.detail.error;
+  if (event.detail.inputMethods !== undefined) {
+    inputMethods.value = event.detail.inputMethods;
+  }
+}
+
+function hasNonShortcutChange(previous: Settings, next: Settings): boolean {
+  return (
+    previous.showTray !== next.showTray ||
+    previous.autostart !== next.autostart ||
+    previous.quickInputWidth !== next.quickInputWidth ||
+    previous.quickInputHeight !== next.quickInputHeight ||
+    previous.quickInputIm !== next.quickInputIm ||
+    previous.theme !== next.theme ||
+    previous.language !== next.language ||
+    previous.metadataBackend !== next.metadataBackend
+  );
 }
 
 function updateSettings(nextSettings: Settings): void {
-  settings.value = nextSettings;
-  postRequest({ type: 'settingsUpdate', settings: nextSettings });
+  const previous = settings.value;
+  settingsError.value = null;
+  // 仅当非快捷键字段确有变更时才做即时乐观更新，纯快捷键变更保持 settings 引用不变
+  // 等待后端确认或失败回滚，避免快捷键输入框提交瞬间被弹回旧值。
+  if (hasNonShortcutChange(previous, nextSettings)) {
+    settings.value = {
+      ...nextSettings,
+      globalShortcutEnabled: previous.globalShortcutEnabled,
+      globalShortcut: previous.globalShortcut,
+      quickInputEnabled: previous.quickInputEnabled,
+      quickInputShortcut: previous.quickInputShortcut,
+    };
+  }
+  if (!postRequest({ type: 'settingsUpdate', settings: nextSettings })) {
+    settings.value = { ...previous };
+    settingsError.value = t('settings.errors.ipcUnavailable');
+  }
 }
 
 function activateLauncher(action: LauncherAction): void {
@@ -240,6 +287,7 @@ function openLauncherTool(tool: LauncherToolId, payload: string): void {
   switch (tool) {
     case 'json':
       jsonPayload.value = payload === '' ? '{}' : payload;
+      hasOpenedJson.value = true;
       view.value = 'json';
       break;
     case 'convert':
@@ -294,6 +342,7 @@ function isSettingsDetail(detail: unknown): detail is SettingsDetail {
   }
   const candidate = detail['settings'];
   const error = detail['error'];
+  const methods = detail['inputMethods'];
   return (
     typeof candidate['showTray'] === 'boolean' &&
     typeof candidate['autostart'] === 'boolean' &&
@@ -303,10 +352,22 @@ function isSettingsDetail(detail: unknown): detail is SettingsDetail {
     typeof candidate['quickInputShortcut'] === 'string' &&
     typeof candidate['quickInputWidth'] === 'number' &&
     typeof candidate['quickInputHeight'] === 'number' &&
+    typeof candidate['quickInputIm'] === 'string' &&
     isThemeMode(candidate['theme']) &&
     isLanguageMode(candidate['language']) &&
     isMetadataBackend(candidate['metadataBackend']) &&
-    (error === null || typeof error === 'string')
+    (error === null || typeof error === 'string') &&
+    (methods === undefined || isInputMethodOptions(methods))
+  );
+}
+
+function isInputMethodOptions(value: unknown): value is readonly InputMethodOption[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (item) =>
+        isRecord(item) && typeof item['id'] === 'string' && typeof item['label'] === 'string',
+    )
   );
 }
 
@@ -394,7 +455,7 @@ onBeforeUnmount(() => {
   <NConfigProvider :locale="naiveLocale" :theme="theme">
     <NMessageProvider>
       <JsonWorkbench
-        v-if="jsonPayload !== ''"
+        v-if="keepJsonMounted"
         v-show="view === 'json'"
         :payload="jsonPayload"
         @convert="openConvertFromJson"
@@ -429,6 +490,7 @@ onBeforeUnmount(() => {
         v-if="view === 'settings'"
         :can-go-back="previousView !== 'idle' && previousView !== 'settings'"
         :error="settingsError"
+        :input-methods="inputMethods"
         :settings="settings"
         :metadata-capabilities="initialState.metadataCapabilities"
         :version="initialState.version"

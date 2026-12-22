@@ -1,4 +1,4 @@
-use devtools_core::Settings;
+use devtools_core::{InputMethodOption, Settings};
 use tao::event_loop::{EventLoop, EventLoopProxy};
 
 use crate::media_processor::{MediaCapabilities, MediaProcessingResult};
@@ -15,6 +15,7 @@ pub struct WindowManager {
 }
 
 impl WindowManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         event_loop: &EventLoop<UserEvent>,
         proxy: EventLoopProxy<UserEvent>,
@@ -22,6 +23,7 @@ impl WindowManager {
         converter_capabilities: ConverterCapabilities,
         media_capabilities: MediaCapabilities,
         metadata_capabilities: MetadataCapabilities,
+        input_methods: Vec<InputMethodOption>,
         quick_input_history: Vec<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
@@ -32,6 +34,7 @@ impl WindowManager {
                 converter_capabilities,
                 media_capabilities,
                 metadata_capabilities,
+                input_methods,
             )?,
             quick_input: QuickInputWindow::new(proxy, quick_input_history)?,
         })
@@ -39,6 +42,10 @@ impl WindowManager {
 
     pub fn id(&self) -> tao::window::WindowId {
         self.webview.id()
+    }
+
+    pub fn mark_frontend_ready(&self) {
+        self.webview.mark_frontend_ready();
     }
 
     pub fn open_launcher(&self) {
@@ -89,12 +96,17 @@ impl WindowManager {
         self.webview.open_color();
     }
 
-    pub fn open_settings(&self, settings: Settings) {
-        self.webview.open_settings(settings);
+    pub fn open_settings(&self, settings: Settings, input_methods: &[InputMethodOption]) {
+        self.webview.open_settings(settings, input_methods);
     }
 
-    pub fn send_settings(&self, settings: Settings, error: Option<&str>) {
-        self.webview.send_settings(settings, error);
+    pub fn send_settings(
+        &self,
+        settings: Settings,
+        error: Option<&str>,
+        input_methods: &[InputMethodOption],
+    ) {
+        self.webview.send_settings(settings, error, input_methods);
     }
 
     pub fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {

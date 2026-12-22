@@ -1,19 +1,27 @@
 //! Linux 全局快捷键后端：Wayland 走 XDG GlobalShortcuts portal，X11 复用 global-hotkey。
 
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
+use ashpd::desktop::global_shortcuts::{
+    BindShortcutsOptions, GlobalShortcuts, ListShortcutsOptions, NewShortcut,
+};
 use ashpd::desktop::{CreateSessionOptions, Session};
 use ashpd::AppID;
 use futures::StreamExt;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tokio::sync::mpsc as tokio_mpsc;
+use tokio::time::Instant;
 
 type ShortcutEventHandler = Arc<dyn Fn(GlobalHotKeyEvent) + Send + Sync>;
+type PortalDoneCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Linux 全局快捷键后端；Wayland 使用 Portal，X11 复用 global-hotkey。
 pub struct GlobalShortcutBackend {
@@ -46,20 +54,61 @@ impl GlobalShortcutBackend {
         Ok(Self { inner })
     }
 
+    pub fn is_async(&self) -> bool {
+        matches!(self.inner, GlobalShortcutBackendInner::Portal(_))
+    }
+
     pub fn replace(&mut self, next: &[HotKey]) -> Result<(), String> {
         match &mut self.inner {
-            GlobalShortcutBackendInner::Portal(manager) => manager.replace(next),
+            GlobalShortcutBackendInner::Portal(manager) => {
+                let (sender, receiver) = mpsc::sync_channel(1);
+                manager.replace_async(
+                    next.to_vec(),
+                    Box::new(move |result| {
+                        let _ = sender.send(result);
+                    }),
+                )?;
+                receiver
+                    .recv_timeout(PORTAL_REPLY_TIMEOUT + Duration::from_secs(2))
+                    .map_err(|_| {
+                        "timed out waiting for the global shortcuts portal response".to_owned()
+                    })?
+            }
             GlobalShortcutBackendInner::X11 {
                 manager,
                 registered,
             } => replace_library_hotkeys(manager, registered, next),
         }
     }
+
+    pub fn replace_async(
+        &mut self,
+        next: Vec<HotKey>,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<(), String> {
+        match &mut self.inner {
+            GlobalShortcutBackendInner::Portal(manager) => manager.replace_async(next, on_done),
+            GlobalShortcutBackendInner::X11 {
+                manager,
+                registered,
+            } => {
+                let result = replace_library_hotkeys(manager, registered, &next);
+                on_done(result);
+                Ok(())
+            }
+        }
+    }
 }
 
 fn use_wayland_shortcut_portal() -> bool {
     std::env::var("WAYLAND_DISPLAY").is_ok_and(|value| !value.is_empty())
-        && !std::env::var("GDK_BACKEND").is_ok_and(|value| value == "x11")
+        && !std::env::var("GDK_BACKEND").ok().is_some_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .find(|item| !item.is_empty())
+                .is_some_and(|first| first.eq_ignore_ascii_case("x11"))
+        })
 }
 
 fn replace_library_hotkeys(
@@ -100,13 +149,13 @@ struct PortalShortcutBackend {
 enum PortalShortcutCommand {
     Replace {
         hotkeys: Vec<HotKey>,
-        response: mpsc::SyncSender<Result<(), String>>,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
     },
     Shutdown,
 }
 
 struct ActivePortalShortcutSession {
-    session: Session<GlobalShortcuts>,
+    session: Arc<Session<GlobalShortcuts>>,
     path: String,
 }
 
@@ -121,21 +170,14 @@ impl PortalShortcutBackend {
         Ok(Self { sender })
     }
 
-    fn replace(&self, hotkeys: &[HotKey]) -> Result<(), String> {
-        let (response, result) = mpsc::sync_channel(1);
+    fn replace_async(
+        &self,
+        hotkeys: Vec<HotKey>,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<(), String> {
         self.sender
-            .send(PortalShortcutCommand::Replace {
-                hotkeys: hotkeys.to_vec(),
-                response,
-            })
-            .map_err(|_| "global shortcuts portal thread is unavailable".to_owned())?;
-        // 必须带超时：KDE 首次绑定会弹系统授权对话框，BindShortcuts 直到用户响应
-        // 才返回；若 xdg-desktop-portal 挂死，无限等待会冻结事件循环线程（整个 UI）。
-        // 超时视为注册失败；portal 线程可能稍后才完成绑定，但迟到的结果会在下次
-        // replace 重建会话时被收敛，不会累积。
-        result
-            .recv_timeout(PORTAL_REPLY_TIMEOUT)
-            .map_err(|_| "timed out waiting for the global shortcuts portal response".to_owned())?
+            .send(PortalShortcutCommand::Replace { hotkeys, on_done })
+            .map_err(|_| "global shortcuts portal thread is unavailable".to_owned())
     }
 }
 
@@ -150,7 +192,11 @@ fn run_portal_shortcut_thread(
     handler: ShortcutEventHandler,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
-    let runtime = match tokio::runtime::Runtime::new() {
+    // 仅处理单个 D-Bus portal 会话，使用 current_thread 运行时避免创建多余线程池。
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = ready.send(Err(format!(
@@ -160,6 +206,12 @@ fn run_portal_shortcut_thread(
         }
     };
     runtime.block_on(run_portal_shortcut_loop(receiver, handler, ready));
+}
+
+struct PendingPortalBind {
+    future: Pin<Box<dyn Future<Output = Result<Option<ActivePortalShortcutSession>, String>>>>,
+    created_session: Rc<RefCell<Option<Arc<Session<GlobalShortcuts>>>>>,
+    on_done: Option<PortalDoneCallback>,
 }
 
 async fn run_portal_shortcut_loop(
@@ -173,7 +225,7 @@ async fn run_portal_shortcut_loop(
         }
     }
     let proxy = match GlobalShortcuts::new().await {
-        Ok(proxy) => proxy,
+        Ok(proxy) => Arc::new(proxy),
         Err(error) => {
             let _ = ready.send(Err(format!(
                 "failed to start global shortcuts portal proxy: {error}"
@@ -204,14 +256,66 @@ async fn run_portal_shortcut_loop(
     }
 
     let mut active_session: Option<ActivePortalShortcutSession> = None;
+    let mut pending_bind: Option<PendingPortalBind> = None;
     loop {
         tokio::select! {
             command = receiver.recv() => match command {
-                Some(PortalShortcutCommand::Replace { hotkeys, response }) => {
-                    let result = replace_portal_shortcuts(&proxy, &mut active_session, &hotkeys).await;
-                    let _ = response.send(result);
+                Some(PortalShortcutCommand::Replace { hotkeys, on_done }) => {
+                    cancel_pending_bind(&mut pending_bind).await;
+                    if hotkeys.is_empty() {
+                        if let Some(previous) = active_session.take() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                previous.session.close(),
+                            )
+                            .await;
+                        }
+                        on_done(Ok(()));
+                    } else {
+                        let created_session = Rc::new(RefCell::new(None));
+                        let bind_proxy = Arc::clone(&proxy);
+                        let slot = Rc::clone(&created_session);
+                        pending_bind = Some(PendingPortalBind {
+                            future: Box::pin(bind_new_portal_session(bind_proxy, hotkeys, slot)),
+                            created_session,
+                            on_done: Some(on_done),
+                        });
+                    }
                 }
                 Some(PortalShortcutCommand::Shutdown) | None => break,
+            },
+            result = async {
+                match pending_bind.as_mut() {
+                    Some(pending) => pending.future.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            }, if pending_bind.is_some() => {
+                if let Some(mut finished) = pending_bind.take() {
+                    match result {
+                        Ok(Some(new_session)) => {
+                            if let Some(previous) = active_session.replace(new_session) {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    previous.session.close(),
+                                )
+                                .await;
+                            }
+                            if let Some(on_done) = finished.on_done.take() {
+                                on_done(Ok(()));
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(on_done) = finished.on_done.take() {
+                                on_done(Ok(()));
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(on_done) = finished.on_done.take() {
+                                on_done(Err(error));
+                            }
+                        }
+                    }
+                }
             },
             event = activated.next() => match event {
                 Some(event) => dispatch_portal_shortcut_event(
@@ -235,36 +339,58 @@ async fn run_portal_shortcut_loop(
             },
         }
     }
+    cancel_pending_bind(&mut pending_bind).await;
     if let Some(active) = active_session {
-        let _ = active.session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), active.session.close()).await;
     }
 }
 
-async fn replace_portal_shortcuts(
-    proxy: &GlobalShortcuts,
-    active: &mut Option<ActivePortalShortcutSession>,
-    hotkeys: &[HotKey],
-) -> Result<(), String> {
-    if let Some(previous) = active.take() {
-        if let Err(error) = previous.session.close().await {
-            eprintln!(
-                "devtools-workerd: old global shortcuts session was already unavailable: {error}"
-            );
+async fn cancel_pending_bind(pending_bind: &mut Option<PendingPortalBind>) {
+    if let Some(mut previous) = pending_bind.take() {
+        // 先销毁正在等待的绑定 future，再关闭其可能已创建的临时会话，避免孤儿会话与弹窗残留。
+        drop(previous.future);
+        let pending_session = previous.created_session.borrow_mut().take();
+        if let Some(session) = pending_session {
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+        }
+        if let Some(on_done) = previous.on_done.take() {
+            on_done(Err("global shortcuts update superseded".to_owned()));
         }
     }
-    if hotkeys.is_empty() {
-        return Ok(());
-    }
+}
 
-    let session = proxy
-        .create_session(CreateSessionOptions::default())
-        .await
-        .map_err(|error| format!("failed to create global shortcuts session: {error}"))?;
-    let path = serde_json::to_value(&session)
-        .map_err(|error| format!("failed to serialize global shortcuts session: {error}"))?
-        .as_str()
-        .ok_or("global shortcuts session path is not a string")?
-        .to_owned();
+async fn bind_new_portal_session(
+    proxy: Arc<GlobalShortcuts>,
+    hotkeys: Vec<HotKey>,
+    created_slot: Rc<RefCell<Option<Arc<Session<GlobalShortcuts>>>>>,
+) -> Result<Option<ActivePortalShortcutSession>, String> {
+    // 整次建会话 + 绑定共享单一 deadline，避免分段超时相加超过同步调用方等待上限。
+    let deadline = Instant::now() + PORTAL_REPLY_TIMEOUT;
+
+    let session = tokio::time::timeout_at(
+        deadline,
+        proxy.create_session(CreateSessionOptions::default()),
+    )
+    .await
+    .map_err(|_| "timed out creating global shortcuts session".to_owned())?
+    .map_err(|error| format!("failed to create global shortcuts session: {error}"))?;
+    let session = Arc::new(session);
+
+    let path = match serde_json::to_value(session.as_ref())
+        .map_err(|error| format!("failed to serialize global shortcuts session: {error}"))
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| "global shortcuts session path is not a string".to_owned())
+        }) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+            return Err(error);
+        }
+    };
+
     let shortcuts = hotkeys
         .iter()
         .map(|hotkey| {
@@ -272,15 +398,65 @@ async fn replace_portal_shortcuts(
                 .preferred_trigger(hotkey_to_wayland_trigger(*hotkey).as_deref())
         })
         .collect::<Vec<_>>();
-    let request = proxy
-        .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
-        .await
-        .map_err(|error| format!("failed to bind global shortcuts: {error}"))?;
-    request
-        .response()
-        .map_err(|error| format!("global shortcuts request was rejected: {error}"))?;
-    *active = Some(ActivePortalShortcutSession { session, path });
-    Ok(())
+
+    // 保留句柄副本以便外部取消该 future 时能够显式关闭临时 Portal 会话。
+    *created_slot.borrow_mut() = Some(Arc::clone(&session));
+
+    // 先静默查询 Portal 已持久化的快捷键：KDE Plasma 6 会在 CreateSession 时自动恢复
+    // kglobalshortcutsrc 中已授权的绑定；若目标快捷键全部已存在且有效，则无需再调用
+    // BindShortcuts，避免每次启动/重启反复弹出系统快捷键授权设置框。
+    if let Ok(Ok(list_request)) = tokio::time::timeout_at(
+        deadline,
+        proxy.list_shortcuts(session.as_ref(), ListShortcutsOptions::default()),
+    )
+    .await
+    {
+        if let Ok(listed) = list_request.response() {
+            let existing = listed
+                .shortcuts()
+                .iter()
+                .map(|shortcut| (shortcut.id(), shortcut.trigger_description()))
+                .collect::<Vec<_>>();
+            if portal_shortcuts_already_bound(&existing, &hotkeys) {
+                let _ = created_slot.borrow_mut().take();
+                return Ok(Some(ActivePortalShortcutSession { session, path }));
+            }
+        }
+    }
+
+    let bind_outcome = tokio::time::timeout_at(
+        deadline,
+        proxy.bind_shortcuts(
+            session.as_ref(),
+            &shortcuts,
+            None,
+            BindShortcutsOptions::default(),
+        ),
+    )
+    .await;
+
+    let request = match bind_outcome {
+        Ok(Ok(request)) => request,
+        Ok(Err(error)) => {
+            let _ = created_slot.borrow_mut().take();
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+            return Err(format!("failed to bind global shortcuts: {error}"));
+        }
+        Err(_) => {
+            let _ = created_slot.borrow_mut().take();
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+            return Err("timed out waiting for the global shortcuts portal response".to_owned());
+        }
+    };
+
+    if let Err(error) = request.response() {
+        let _ = created_slot.borrow_mut().take();
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+        return Err(format!("global shortcuts request was rejected: {error}"));
+    }
+
+    let _ = created_slot.borrow_mut().take();
+    Ok(Some(ActivePortalShortcutSession { session, path }))
 }
 
 fn dispatch_portal_shortcut_event(
@@ -297,6 +473,28 @@ fn dispatch_portal_shortcut_event(
     ) {
         handler(GlobalHotKeyEvent { id, state });
     }
+}
+
+/// 仅当 Portal 会话中已生效（trigger 非空）的快捷键集合与当前请求集合精确一致时才跳过 `BindShortcuts`。
+/// 若存在已禁用但仍挂着非空 trigger 的残留绑定，必须重新绑定以释放 KWin 的全局抢占；
+/// 若残留条目 trigger 已为空则忽略，避免反复弹出授权窗。
+fn portal_shortcuts_already_bound(existing: &[(&str, &str)], requested: &[HotKey]) -> bool {
+    if requested.is_empty() {
+        return false;
+    }
+    let requested_ids = requested
+        .iter()
+        .map(|hotkey| hotkey.id().to_string())
+        .collect::<Vec<_>>();
+    let all_requested_bound = requested_ids.iter().all(|expected_id| {
+        existing
+            .iter()
+            .any(|(id, trigger)| *id == expected_id && !trigger.trim().is_empty())
+    });
+    let no_stale_active_binding = existing.iter().all(|(id, trigger)| {
+        trigger.trim().is_empty() || requested_ids.iter().any(|expected| expected == id)
+    });
+    all_requested_bound && no_stale_active_binding
 }
 
 fn portal_shortcut_event_id(
@@ -465,5 +663,48 @@ mod tests {
             portal_shortcut_event_id(Some("/session/current"), "/session/current", "invalid"),
             None
         );
+    }
+
+    #[test]
+    fn skips_rebind_when_portal_already_has_all_requested_shortcuts() {
+        let launcher: HotKey = "Ctrl+Alt+Space".parse().unwrap();
+        let quick_input: HotKey = "Ctrl+Alt+KeyI".parse().unwrap();
+        let launcher_id = launcher.id().to_string();
+        let quick_input_id = quick_input.id().to_string();
+
+        assert!(portal_shortcuts_already_bound(
+            &[
+                (launcher_id.as_str(), "Ctrl+Alt+Space"),
+                (quick_input_id.as_str(), "Ctrl+Alt+I"),
+            ],
+            &[launcher, quick_input],
+        ));
+        assert!(!portal_shortcuts_already_bound(
+            &[(launcher_id.as_str(), "Ctrl+Alt+Space")],
+            &[launcher, quick_input],
+        ));
+        assert!(!portal_shortcuts_already_bound(
+            &[
+                (launcher_id.as_str(), "Ctrl+Alt+Space"),
+                (quick_input_id.as_str(), ""),
+            ],
+            &[launcher, quick_input],
+        ));
+        // 关闭单个快捷键后，若 KWin 仍保留被禁快捷键的有效绑定，必须重新绑定以释放全局吞键。
+        assert!(!portal_shortcuts_already_bound(
+            &[
+                (launcher_id.as_str(), "Ctrl+Alt+Space"),
+                (quick_input_id.as_str(), "Ctrl+Alt+I"),
+            ],
+            &[launcher],
+        ));
+        // 若多余历史条目的 trigger 已为空，不误触发重复授权弹窗。
+        assert!(portal_shortcuts_already_bound(
+            &[
+                (launcher_id.as_str(), "Ctrl+Alt+Space"),
+                (quick_input_id.as_str(), ""),
+            ],
+            &[launcher],
+        ));
     }
 }

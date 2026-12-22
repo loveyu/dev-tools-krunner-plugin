@@ -131,7 +131,7 @@ impl Display for ContextError {
             Self::TooLarge { actual, maximum } => {
                 write!(
                     formatter,
-                    "JSON is too large: {actual} bytes (maximum {maximum})"
+                    "input is too large: {actual} bytes (maximum {maximum})"
                 )
             }
             Self::InvalidJson(error) => write!(formatter, "invalid JSON: {error}"),
@@ -159,12 +159,23 @@ pub struct Settings {
     pub quick_input_width: u32,
     #[serde(default = "default_quick_input_height")]
     pub quick_input_height: u32,
+    /// 打开快速输入窗口时自动切换的输入法标识（如 Linux Fcitx5 的 `pinyin` / `rime` / `auto`；空串表示不切换）。
+    #[serde(default)]
+    pub quick_input_im: String,
     #[serde(default)]
     pub theme: ThemeMode,
     #[serde(default)]
     pub language: LanguageMode,
     #[serde(default)]
     pub metadata_backend: MetadataBackend,
+}
+
+/// 桌面环境中可用的输入法候选项（用于设置页下拉选择）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputMethodOption {
+    pub id: String,
+    pub label: String,
 }
 
 /// 媒体元数据读取后端；内置实现不依赖系统命令，外部模式使用用户 PATH 中的 ExifTool。
@@ -230,6 +241,7 @@ impl Default for Settings {
             quick_input_shortcut: default_quick_input_shortcut(),
             quick_input_width: default_quick_input_width(),
             quick_input_height: default_quick_input_height(),
+            quick_input_im: String::new(),
             theme: ThemeMode::System,
             language: LanguageMode::System,
             metadata_backend: MetadataBackend::Builtin,

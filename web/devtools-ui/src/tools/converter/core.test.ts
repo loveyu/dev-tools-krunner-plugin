@@ -114,13 +114,57 @@ describe('Web codecs', () => {
     expect(merged['owner']).toEqual({ name: 'devtools', stage: 'second', extra: 1 });
   });
 
-  it('拒绝 XML DOCTYPE 和原型污染键', () => {
+  it('XML 开启标准实体往返且缩进不污染 #text', () => {
+    const xml = '<root>\n  <msg>a &amp; b &lt; c</msg>\n</root>';
+    const parsed = parse('xml', xml) as Record<string, unknown>;
+    expect(parsed).toEqual({ root: { msg: 'a & b < c' } });
+    const serialized = codec('xml').stringify?.(parsed as never) ?? '';
+    expect(serialized).toContain('&amp;');
+    expect(serialized).toContain('&lt;');
+    expect(parse('xml', serialized)).toEqual({ root: { msg: 'a & b < c' } });
+  });
+
+  it('json-deep 不把 64 位长整数字符串强转 Number 丢精度', () => {
+    const parsed = parse(
+      'json-deep',
+      '{"orderId":"7358291047291047291","flag":"true","nested":"{\\"ok\\":1}"}',
+    );
+    expect(parsed).toEqual({
+      orderId: '7358291047291047291',
+      flag: 'true',
+      nested: { ok: 1 },
+    });
+  });
+
+  it('RFC3986 Query 保留加号与问号前缀，Cookie 容忍字面 %，非法 Base64+Gzip 返回稳定错误键', () => {
+    expect(parse('query-rfc3986', '?expr=a+b&ok=1')).toEqual({ expr: 'a+b', ok: '1' });
+    expect(parse('cookie', 'discount=100%; token=abc')).toEqual({
+      discount: '100%',
+      token: 'abc',
+    });
+    expect(() => parse('base64-gzip', 'SGVsbG8=')).toThrow('convert.errors.invalidBase64Gzip');
+    expect(() => codec('csv').stringify?.([1, 2, 3])).toThrow(
+      'convert.errors.tableUnsupportedInput',
+    );
+  });
+
+  it('拒绝 XML DOCTYPE、CSV __proto__ 列头和原型污染键，并容忍边界标量', () => {
     expect(() => parse('xml', '<!DOCTYPE root><root/>')).toThrow(
       'convert.errors.xmlDoctypeForbidden',
     );
     expect(() => parse('json', '{"__proto__":{"polluted":true}}')).toThrow(
       'convert.errors.forbiddenObjectKey',
     );
+    expect(() => parse('csv', '__proto__,name\n1,a')).toThrow('convert.errors.forbiddenKey');
+    // 超大纯数字不溢出为 Infinity，保持字符串。
+    expect(parse('ini', `huge=${'9'.repeat(400)}`)).toEqual({ huge: '9'.repeat(400) });
+    // URI 凭据含未编码 `%` 不抛 URIError。
+    expect(parse('uri', 'https://user%ZZ:pass%2@example.com/a')).toMatchObject({
+      user: 'user%ZZ',
+      pass: 'pass%2',
+    });
+    // 非对象 JWT header/payload 必须拒绝。
+    expect(() => parse('jwt', 'MQ.Mg.')).toThrow('convert.errors.jwtSegments');
   });
 });
 
@@ -137,16 +181,26 @@ describe('detectFormat', () => {
     ['<root><name>devtools</name></root>', 'xml'],
     ['https://example.com/a?x=1', 'uri'],
     ['a:1:{s:1:"a";i:1;}', 'php-serialize'],
+    ['H4sIAAAAAAAAA8tIzcnJVyjPL8pJAQCFEUoNCwAAAA==', 'base64-gzip'],
     ['name=devtools&desktop=kde', 'query-rfc3986'],
+    ['?a=1', 'query-rfc3986'],
     ['a=1', 'cookie'],
+    ['a=1; b=2;', 'cookie'],
     ['token=abc123', 'cookie'],
     ['name,desktop\ndevtools,kde', 'csv'],
     ['name\tdesktop\ndevtools\tkde', 'tsv'],
     ['name:devtools\ndesktop:kde', 'postman-bulk'],
+    ['filter:status=active\nnote:hello↵world', 'postman-bulk'],
     ['[owner]\nname = "devtools"', 'toml'],
+    ['ports = [8000, 8001]\nhosts = ["a", "b"]', 'toml'],
     ['[owner]\nname=devtools', 'ini'],
     ['name: devtools', 'yaml'],
+    ['a: 1\nb: 2', 'yaml'],
+    ['name: devtools\nversion: 1.0', 'yaml'],
+    ['user:\n  name: loveyu\n  age: 30', 'yaml'],
+    ['name: demo\nnested:\n  child: 1\ntags:\n  [x, y]', 'yaml'],
     ['SGVsbG8=', 'base64'],
+    ['aGVsbG8gdw==', 'base64'],
     ['hello%20world', 'url-encode'],
     ['ordinary text', 'plain'],
   ])('把 %s 探测为 %s', (text, expected) => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { colorFromHex, colorFromHsv, colorFromRgb, normalizeHex } from './model';
+import { colorFromHex, colorFromHsv, colorFromRgb, normalizeHex, rgbToHsv } from './model';
 
 describe('color model', () => {
   it('normalizes three and six digit colors', () => {
@@ -19,6 +19,10 @@ describe('color model', () => {
       rgb: 'rgb(0, 128, 255)',
       hsl: 'hsl(210, 100%, 50%)',
     });
+    expect(colorFromRgb(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY).hex).toBe(
+      '#000000',
+    );
+    expect(colorFromRgb(255, 0, 1).hsl).toBe('hsl(0, 100%, 50%)');
     expect(colorFromHex('#fff')?.hsl).toBe('hsl(0, 0%, 100%)');
   });
 
@@ -34,5 +38,23 @@ describe('color model', () => {
     expect(colorFromHsv(-60, -1, 2).hex).toBe('#FFFFFF');
     expect(colorFromRgb(128, 255, 0).hsl).toBe('hsl(90, 100%, 50%)');
     expect(colorFromRgb(0, 128, 255).hsl).toBe('hsl(210, 100%, 50%)');
+  });
+
+  it('converts RGB back to HSV across chromatic and achromatic colors', () => {
+    expect(rgbToHsv(255, 0, 0)).toEqual({ hue: 0, saturation: 1, value: 1 });
+    expect(rgbToHsv(0, 255, 0)).toEqual({ hue: 120, saturation: 1, value: 1 });
+    expect(rgbToHsv(0, 0, 255)).toEqual({ hue: 240, saturation: 1, value: 1 });
+    expect(rgbToHsv(255, 0, 1).hue).toBe(0);
+    expect(rgbToHsv(128, 128, 128, 210)).toEqual({
+      hue: 210,
+      saturation: 0,
+      value: 128 / 255,
+    });
+    expect(rgbToHsv(0, 0, 0, -30)).toEqual({ hue: 330, saturation: 0, value: 0 });
+    expect(rgbToHsv(Number.NaN, Number.NaN, Number.NaN, 10)).toEqual({
+      hue: 10,
+      saturation: 0,
+      value: 0,
+    });
   });
 });

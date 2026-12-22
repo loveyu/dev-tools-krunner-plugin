@@ -50,9 +50,18 @@ export function countMatches(node: JsonTreeNode, query: string): number {
   if (normalizedQuery.length === 0) {
     return 0;
   }
+  return countNormalizedMatches(node, normalizedQuery);
+}
 
+function countNormalizedMatches(node: JsonTreeNode, normalizedQuery: string): number {
   const ownMatch = nodeMatches(node, normalizedQuery) ? 1 : 0;
-  return ownMatch + node.children.reduce((total, child) => total + countMatches(child, query), 0);
+  return (
+    ownMatch +
+    node.children.reduce(
+      (total, child) => total + countNormalizedMatches(child, normalizedQuery),
+      0,
+    )
+  );
 }
 
 function buildNode(key: string, path: string, value: JsonValue): JsonTreeNode {

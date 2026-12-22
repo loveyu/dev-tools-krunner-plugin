@@ -7,6 +7,7 @@ mod application;
 mod color_picker;
 mod global_shortcut;
 mod ipc;
+mod media_parser;
 mod media_processor;
 mod metadata_processor;
 mod native_converter;

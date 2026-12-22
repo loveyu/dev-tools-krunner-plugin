@@ -1,5 +1,7 @@
-use devtools_core::Settings;
+use devtools_core::{InputMethodOption, Settings};
 use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,6 +32,7 @@ struct InitialState {
     converter_capabilities: ConverterCapabilities,
     media_capabilities: MediaCapabilities,
     metadata_capabilities: MetadataCapabilities,
+    input_methods: Vec<InputMethodOption>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +46,7 @@ struct JsonDetail<'a> {
 struct SettingsDetail<'a> {
     settings: Settings,
     error: Option<&'a str>,
+    input_methods: &'a [InputMethodOption],
 }
 
 struct WebViewDebug {
@@ -117,13 +121,62 @@ fn development_port_path() -> PathBuf {
     std::env::temp_dir().join(DEVELOPMENT_PORT_FILE)
 }
 
+/// 冷启动期间待派发脚本队列的硬上限，防止前端异常未就绪时常驻 Worker 无界增长内存。
+const MAX_PENDING_SCRIPTS: usize = 32;
+const MAX_PENDING_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingScripts {
+    entries: VecDeque<(String, String)>,
+    total_bytes: usize,
+}
+
+impl PendingScripts {
+    fn push(&mut self, event_name: &str, script: String) {
+        // 幂等状态事件只保留最新一条，避免设置页或状态同步堆积重复脚本。
+        if event_name == "devtools:settings" {
+            self.entries.retain(|(name, existing)| {
+                if name == event_name {
+                    self.total_bytes = self.total_bytes.saturating_sub(existing.len());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let script_len = script.len();
+        if script_len > MAX_PENDING_SCRIPT_BYTES {
+            eprintln!("devtools-workerd: dropped oversized pending web event ({script_len} bytes)");
+            return;
+        }
+        while self.entries.len() >= MAX_PENDING_SCRIPTS
+            || self.total_bytes + script_len > MAX_PENDING_SCRIPT_BYTES
+        {
+            let Some((_, dropped)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(dropped.len());
+        }
+        self.total_bytes += script_len;
+        self.entries.push_back((event_name.to_owned(), script));
+    }
+
+    fn drain(&mut self) -> Vec<String> {
+        self.total_bytes = 0;
+        self.entries.drain(..).map(|(_, script)| script).collect()
+    }
+}
+
 /// WebView 管理器。JSON 工作台与设置页复用同一个前端实例。
 pub struct WebViewManager {
     window: Window,
     webview: WebView,
+    frontend_ready: std::cell::Cell<bool>,
+    pending_scripts: RefCell<PendingScripts>,
 }
 
 impl WebViewManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         event_loop: &EventLoop<UserEvent>,
         proxy: EventLoopProxy<UserEvent>,
@@ -131,6 +184,7 @@ impl WebViewManager {
         converter_capabilities: ConverterCapabilities,
         media_capabilities: MediaCapabilities,
         metadata_capabilities: MetadataCapabilities,
+        input_methods: Vec<InputMethodOption>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let debug = WebViewDebug::from_environment()?;
         let monitor = event_loop.primary_monitor();
@@ -150,6 +204,7 @@ impl WebViewManager {
             converter_capabilities,
             media_capabilities,
             metadata_capabilities,
+            input_methods,
         };
         let initial_state =
             serde_json::to_string(&initial_state).expect("InitialState 只含可序列化字段");
@@ -163,9 +218,14 @@ impl WebViewManager {
             WEB_APP,
             debug.development_url.as_deref(),
         );
+        let allowed_dev_origin = debug
+            .development_url
+            .as_deref()
+            .and_then(|value| Url::parse(value).ok())
+            .map(|url| url.origin().ascii_serialization());
         // 兜底加固：内嵌 HTML 的 WebView 无法自行打开外部站点。
         // - 新窗口请求（target=_blank / window.open）：一律拒绝并交给系统默认浏览器。
-        // - 普通导航：只放行应用自身（blob/data/about、自定义协议与调试服务器）。
+        // - 普通导航：生产模式仅放行应用自身协议/about/blob，调试模式仅额外放行精确匹配的开发服务器 origin。
         let builder = builder
             .with_devtools(debug.enabled)
             .with_clipboard(true)
@@ -176,7 +236,9 @@ impl WebViewManager {
                 }
                 wry::NewWindowResponse::Deny
             })
-            .with_navigation_handler(|url: String| is_internal_navigation_url(&url))
+            .with_navigation_handler(move |url: String| {
+                is_internal_navigation_url(&url, allowed_dev_origin.as_deref())
+            })
             .with_ipc_handler(move |request| {
                 let _ = web_proxy.send_event(UserEvent::WebMessage(request.body().to_owned()));
             });
@@ -189,7 +251,23 @@ impl WebViewManager {
             );
         }
 
-        Ok(Self { window, webview })
+        Ok(Self {
+            window,
+            webview,
+            frontend_ready: std::cell::Cell::new(false),
+            pending_scripts: RefCell::new(PendingScripts::default()),
+        })
+    }
+
+    /// 前端挂载完成后调用：立即冲刷冷启动期间在 Rust 侧缓冲的待派发事件。
+    pub fn mark_frontend_ready(&self) {
+        self.frontend_ready.set(true);
+        let scripts = self.pending_scripts.borrow_mut().drain();
+        for script in scripts {
+            if let Err(error) = self.webview.evaluate_script(&script) {
+                eprintln!("devtools-workerd: failed to flush pending web event: {error}");
+            }
+        }
     }
 
     pub fn id(&self) -> tao::window::WindowId {
@@ -256,15 +334,27 @@ impl WebViewManager {
         self.show();
     }
 
-    pub fn open_settings(&self, settings: Settings) {
+    pub fn open_settings(&self, settings: Settings, input_methods: &[InputMethodOption]) {
         self.use_workspace_size();
-        self.send_settings(settings, None);
+        self.send_settings(settings, None, input_methods);
         self.dispatch("devtools:open-settings", &());
         self.show();
     }
 
-    pub fn send_settings(&self, settings: Settings, error: Option<&str>) {
-        self.dispatch("devtools:settings", &SettingsDetail { settings, error });
+    pub fn send_settings(
+        &self,
+        settings: Settings,
+        error: Option<&str>,
+        input_methods: &[InputMethodOption],
+    ) {
+        self.dispatch(
+            "devtools:settings",
+            &SettingsDetail {
+                settings,
+                error,
+                input_methods,
+            },
+        );
     }
 
     pub fn send_native_conversion_result(&self, result: &NativeConversionResult) {
@@ -284,7 +374,7 @@ impl WebViewManager {
     }
 
     pub fn hide(&self) {
-        self.window.set_visible(false);
+        platform::hide_window(&self.window);
     }
 
     pub fn restore(&self) {
@@ -302,11 +392,7 @@ impl WebViewManager {
     }
 
     fn show(&self) {
-        self.window.set_visible(true);
-        self.window.set_focus();
-        if let Err(error) = self.webview.focus() {
-            eprintln!("devtools-workerd: failed to focus webview: {error}");
-        }
+        platform::present_window(&self.window, &self.webview);
     }
 
     fn use_workspace_size(&self) {
@@ -323,13 +409,20 @@ impl WebViewManager {
     }
 
     fn dispatch(&self, event_name: &str, detail: &impl Serialize) {
-        let event_name = serde_json::to_string(event_name).expect("事件名应可序列化");
+        let encoded_name = serde_json::to_string(event_name).expect("事件名应可序列化");
         let detail = serde_json::to_string(detail).expect("事件数据应可序列化");
         let script = format!(
-            "window.__DEVTOOLS_DISPATCH__\n\
-             ? window.__DEVTOOLS_DISPATCH__({event_name}, {detail})\n\
-             : window.__DEVTOOLS_PENDING_EVENTS__.push({{ name: {event_name}, detail: {detail} }});"
+            "if (window.__DEVTOOLS_DISPATCH__) {{\n\
+               window.__DEVTOOLS_DISPATCH__({encoded_name}, {detail});\n\
+             }} else {{\n\
+               window.__DEVTOOLS_PENDING_EVENTS__ = window.__DEVTOOLS_PENDING_EVENTS__ || [];\n\
+               window.__DEVTOOLS_PENDING_EVENTS__.push({{ name: {encoded_name}, detail: {detail} }});\n\
+             }}"
         );
+        if !self.frontend_ready.get() {
+            self.pending_scripts.borrow_mut().push(event_name, script);
+            return;
+        }
         if let Err(error) = self.webview.evaluate_script(&script) {
             eprintln!("devtools-workerd: failed to dispatch web event: {error}");
         }
@@ -355,17 +448,43 @@ fn environment_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// 判断导航目标是否属于应用自身（blob/data/about、自定义协议与调试服务器），
-/// 用于拒绝 WebView 被外部站点导航顶替。
-fn is_internal_navigation_url(url: &str) -> bool {
+/// 判断导航目标是否属于应用自身，用于拒绝 WebView 被外部站点或非授权回环服务顶替。
+///
+/// - 生产模式（`allowed_dev_origin == None`）：仅放行 `about:blank`、`devtools://`、
+///   `blob:`，以及仅在 Windows WebView2 下放行无端口的 `http://devtools.localhost/...`。
+/// - 调试模式：额外放行与 `allowed_dev_origin` 精确匹配的回环开发服务器。
+fn is_internal_navigation_url(url: &str, allowed_dev_origin: Option<&str>) -> bool {
+    is_internal_navigation_url_for_platform(
+        url,
+        allowed_dev_origin,
+        platform::allow_windows_custom_protocol_host(),
+    )
+}
+
+fn is_internal_navigation_url_for_platform(
+    url: &str,
+    allowed_dev_origin: Option<&str>,
+    allow_windows_custom_protocol_host: bool,
+) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
     match parsed.scheme() {
         "http" | "https" => {
-            matches!(parsed.host(), Some(host @ (url::Host::Ipv4(_) | url::Host::Ipv6(_) | url::Host::Domain(_))) if host_is_loopback(&host))
+            if allow_windows_custom_protocol_host
+                && parsed.scheme() == "http"
+                && parsed.port().is_none()
+                && matches!(
+                    parsed.host(),
+                    Some(url::Host::Domain(domain)) if domain.eq_ignore_ascii_case("devtools.localhost")
+                )
+            {
+                return true;
+            }
+            allowed_dev_origin.is_some_and(|origin| parsed.origin().ascii_serialization() == origin)
         }
-        "blob" | "data" | "about" | "devtools" => true,
+        "devtools" | "blob" => true,
+        "about" => parsed.path().eq_ignore_ascii_case("blank"),
         _ => false,
     }
 }
@@ -427,23 +546,72 @@ mod tests {
     #[test]
     fn navigation_guard_only_allows_app_owned_urls() {
         for value in [
-            "http://127.0.0.1:7173/",
-            "http://localhost:5173/index.html",
-            "http://[::1]:9333/Main.html",
             "blob:http://127.0.0.1:7173/5a646392",
             "about:blank",
             "devtools://localhost/index.html",
         ] {
-            assert!(is_internal_navigation_url(value), "应放行 {value}");
+            assert!(
+                is_internal_navigation_url_for_platform(value, None, false),
+                "Linux 生产模式应放行 {value}"
+            );
+            assert!(
+                is_internal_navigation_url_for_platform(value, None, true),
+                "Windows 生产模式应放行 {value}"
+            );
         }
+        // Windows WebView2 自定义协议映射仅放行无端口 http://devtools.localhost，Linux 生产模式禁止。
+        assert!(is_internal_navigation_url_for_platform(
+            "http://devtools.localhost/index.html",
+            None,
+            true
+        ));
+        assert!(!is_internal_navigation_url_for_platform(
+            "http://devtools.localhost/index.html",
+            None,
+            false
+        ));
+        assert!(!is_internal_navigation_url_for_platform(
+            "http://devtools.localhost:8080/index.html",
+            None,
+            true
+        ));
+        assert!(!is_internal_navigation_url_for_platform(
+            "https://devtools.localhost/index.html",
+            None,
+            true
+        ));
+        assert!(is_internal_navigation_url_for_platform(
+            "http://127.0.0.1:7173/",
+            Some("http://127.0.0.1:7173"),
+            false
+        ));
         for value in [
+            "http://127.0.0.1:7173/",
+            "http://localhost:5173/index.html",
+            "data:text/html,<script>alert(1)</script>",
             "https://github.com/TransparentLC/watermarker",
             "http://example.com/",
             "file:///etc/passwd",
             "javascript:alert(1)",
             "not a url",
         ] {
-            assert!(!is_internal_navigation_url(value), "应拒绝 {value}");
+            assert!(
+                !is_internal_navigation_url_for_platform(value, None, true),
+                "生产模式应拒绝 {value}"
+            );
         }
+    }
+
+    #[test]
+    fn pending_scripts_queue_is_bounded_and_deduplicates_settings() {
+        let mut queue = PendingScripts::default();
+        queue.push("devtools:settings", "first".to_owned());
+        queue.push("devtools:settings", "second".to_owned());
+        assert_eq!(queue.entries.len(), 1);
+        for index in 0..(MAX_PENDING_SCRIPTS + 5) {
+            queue.push("devtools:open-json", format!("script-{index}"));
+        }
+        assert_eq!(queue.entries.len(), MAX_PENDING_SCRIPTS);
+        assert_eq!(queue.drain().len(), MAX_PENDING_SCRIPTS);
     }
 }

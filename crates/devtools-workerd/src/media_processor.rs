@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -9,12 +9,17 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
-use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
 
+use crate::media_parser::{parse_tesseract_tsv, parse_zbar_output, BarcodeResult, OcrResult};
+use crate::platform;
 use crate::UserEvent;
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(500);
+const MAX_OCR_LANGUAGES: usize = 8;
+const MAX_QUEUE_DEPTH: usize = 8;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = (MAX_IMAGE_BYTES * 4 / 3) + 4;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -104,14 +109,14 @@ struct MediaJob {
 /// 串行执行外部识别程序，避免多张大图同时抢占桌面资源。
 pub struct MediaProcessor {
     capabilities: MediaCapabilities,
-    sender: Sender<MediaJob>,
+    sender: SyncSender<MediaJob>,
 }
 
 impl MediaProcessor {
     pub fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
         let capabilities = detect_capabilities();
         let worker_capabilities = capabilities.clone();
-        let (sender, receiver) = mpsc::channel::<MediaJob>();
+        let (sender, receiver) = mpsc::sync_channel::<MediaJob>(MAX_QUEUE_DEPTH);
         thread::Builder::new()
             .name("media-processor".to_owned())
             .spawn(move || {
@@ -155,14 +160,17 @@ impl MediaProcessor {
             ));
         }
         self.sender
-            .send(MediaJob {
+            .try_send(MediaJob {
                 request_id,
                 operation,
                 image_base64,
                 mime_type,
                 options,
             })
-            .map_err(|_| "media processor is unavailable".to_owned())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "media processor queue is busy".to_owned(),
+                TrySendError::Disconnected(_) => "media processor is unavailable".to_owned(),
+            })
     }
 }
 
@@ -228,15 +236,59 @@ fn detect_capabilities() -> MediaCapabilities {
     }
 }
 
-fn command_version(program: &str, arguments: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(arguments).output().ok()?;
-    if !output.status.success() {
+fn run_probe_command(program: &str, arguments: &[&str]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command.spawn().ok()?;
+    // 先起 reader 线程并发排水，再 wait_timeout，避免 Windows 4 KiB 管道写满引发假超时死锁。
+    let stdout_rx = child.stdout.take().map(|pipe| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let stderr_rx = child.stderr.take().map(|pipe| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let status = match child.wait_timeout(PROBE_TIMEOUT).ok()? {
+        Some(status) => status,
+        None => {
+            platform::terminate_child_process(&mut child);
+            return None;
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let text = if output.stdout.is_empty() {
-        String::from_utf8(output.stderr).ok()?
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(TIMEOUT_READER_GRACE).ok())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(TIMEOUT_READER_GRACE).ok())
+        .unwrap_or_default();
+    Some((stdout, stderr))
+}
+
+fn command_version(program: &str, arguments: &[&str]) -> Option<String> {
+    let (stdout, stderr) = run_probe_command(program, arguments)?;
+    let text = if stdout.is_empty() {
+        String::from_utf8(stderr).ok()?
     } else {
-        String::from_utf8(output.stdout).ok()?
+        String::from_utf8(stdout).ok()?
     };
     text.lines()
         .next()
@@ -246,10 +298,8 @@ fn command_version(program: &str, arguments: &[&str]) -> Option<String> {
 }
 
 fn detect_tesseract_languages() -> Vec<String> {
-    let output = Command::new("tesseract").arg("--list-langs").output().ok();
-    let mut languages: Vec<String> = output
-        .filter(|result| result.status.success())
-        .and_then(|result| String::from_utf8(result.stdout).ok())
+    let mut languages: Vec<String> = run_probe_command("tesseract", &["--list-langs"])
+        .and_then(|(stdout, _)| String::from_utf8(stdout).ok())
         .map(|text| {
             text.lines()
                 .skip(1)
@@ -263,34 +313,15 @@ fn detect_tesseract_languages() -> Vec<String> {
     languages
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OcrResult {
-    full_text: String,
-    average_confidence: f64,
-    words: Vec<OcrWord>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OcrWord {
-    text: String,
-    confidence: f64,
-    left: u32,
-    top: u32,
-    width: u32,
-    height: u32,
-    #[serde(skip)]
-    line_key: (u32, u32, u32, u32),
-}
-
 fn run_ocr(
     image: &[u8],
     options: &MediaOptions,
     available_languages: &[String],
 ) -> Result<OcrResult, String> {
-    let language = options.language.as_deref().unwrap_or("eng");
-    validate_languages(language, available_languages)?;
+    let language = validate_languages(
+        options.language.as_deref().unwrap_or("eng"),
+        available_languages,
+    )?;
     let page_segmentation_mode = options.page_segmentation_mode.unwrap_or(3);
     if ![3, 4, 6, 11, 12, 13].contains(&page_segmentation_mode) {
         return Err(format!(
@@ -304,118 +335,64 @@ fn run_ocr(
     let psm = page_segmentation_mode.to_string();
     let output = run_with_stdin(
         "tesseract",
-        &["stdin", "stdout", "-l", language, "--psm", &psm, "tsv"],
+        &["stdin", "stdout", "-l", &language, "--psm", &psm, "tsv"],
         image,
     )?;
     parse_tesseract_tsv(&output, minimum_confidence)
 }
 
-fn validate_languages(language: &str, available_languages: &[String]) -> Result<(), String> {
+fn validate_languages(language: &str, available_languages: &[String]) -> Result<String, String> {
     let available: HashSet<&str> = available_languages.iter().map(String::as_str).collect();
-    let requested: Vec<&str> = language.split('+').collect();
-    if requested.is_empty()
-        || requested
-            .iter()
-            .any(|item| item.is_empty() || !available.contains(item))
-    {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for item in language.split('+') {
+        if item.is_empty() || !available.contains(item) {
+            return Err(format!(
+                "unsupported Tesseract language selection: {language}"
+            ));
+        }
+        if seen.insert(item) {
+            normalized.push(item);
+        }
+    }
+    if normalized.is_empty() || normalized.len() > MAX_OCR_LANGUAGES {
         return Err(format!(
             "unsupported Tesseract language selection: {language}"
         ));
     }
-    Ok(())
+    Ok(normalized.join("+"))
 }
 
-fn parse_tesseract_tsv(tsv: &[u8], minimum_confidence: f64) -> Result<OcrResult, String> {
-    let text = std::str::from_utf8(tsv)
-        .map_err(|error| format!("Tesseract returned invalid UTF-8: {error}"))?;
-    let mut words = Vec::new();
-    for line in text.lines().skip(1) {
-        let columns: Vec<&str> = line.splitn(12, '\t').collect();
-        if columns.len() != 12 || columns[0] != "5" {
-            continue;
-        }
-        let word_text = columns[11].trim();
-        if word_text.is_empty() {
-            continue;
-        }
-        let confidence = parse_column::<f64>(&columns, 10, "confidence")?;
-        if confidence < minimum_confidence || confidence < 0.0 {
-            continue;
-        }
-        words.push(OcrWord {
-            text: word_text.to_owned(),
-            confidence,
-            left: parse_column(&columns, 6, "left")?,
-            top: parse_column(&columns, 7, "top")?,
-            width: parse_column(&columns, 8, "width")?,
-            height: parse_column(&columns, 9, "height")?,
-            line_key: (
-                parse_column(&columns, 1, "page")?,
-                parse_column(&columns, 2, "block")?,
-                parse_column(&columns, 3, "paragraph")?,
-                parse_column(&columns, 4, "line")?,
-            ),
-        });
+fn extension_for_barcode_mime(mime_type: &str) -> &'static str {
+    match mime_type {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/bmp" => ".bmp",
+        "image/tiff" => ".tiff",
+        "image/gif" => ".gif",
+        _ => ".img",
     }
-    let average_confidence = if words.is_empty() {
-        0.0
-    } else {
-        words.iter().map(|word| word.confidence).sum::<f64>() / words.len() as f64
-    };
-    let mut lines = Vec::<String>::new();
-    for word in &words {
-        let starts_new_line = words
-            .iter()
-            .position(|candidate| std::ptr::eq(candidate, word))
-            .is_none_or(|index| index == 0 || words[index - 1].line_key != word.line_key);
-        if starts_new_line {
-            lines.push(word.text.clone());
-        } else if let Some(line) = lines.last_mut() {
-            line.push(' ');
-            line.push_str(&word.text);
-        }
-    }
-    Ok(OcrResult {
-        full_text: lines.join("\n"),
-        average_confidence,
-        words,
-    })
 }
 
-fn parse_column<T>(columns: &[&str], index: usize, name: &str) -> Result<T, String>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    columns[index]
-        .parse::<T>()
-        .map_err(|error| format!("invalid Tesseract {name}: {error}"))
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BarcodeResult {
-    codes: Vec<DetectedCode>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DetectedCode {
-    code_type: String,
-    data: String,
-}
-
-fn run_barcode(image: &[u8], _mime_type: &str) -> Result<BarcodeResult, String> {
-    let mut file = NamedTempFile::new()
+fn run_barcode(image: &[u8], mime_type: &str) -> Result<BarcodeResult, String> {
+    let mut file = tempfile::Builder::new()
+        .suffix(extension_for_barcode_mime(mime_type))
+        .tempfile()
         .map_err(|error| format!("failed to create temporary image: {error}"))?;
     file.write_all(image)
         .map_err(|error| format!("failed to write temporary image: {error}"))?;
-    let path = file.path().as_os_str();
-    let mut child = Command::new("zbarimg")
-        .arg("--quiet")
-        .arg(path)
+    // 写入完成后立刻关闭父进程写句柄，防止 Windows 共享锁冲突并保留自动清理路径。
+    let temp_path = file.into_temp_path();
+    let mut command = Command::new("zbarimg");
+    command
+        .args(["--quiet", "--xml", "--"])
+        .arg(temp_path.as_os_str())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start ZBar: {error}"))?;
     let (status, stdout, stderr) = collect_child_output(&mut child, PROCESS_TIMEOUT)?;
@@ -428,41 +405,23 @@ fn run_barcode(image: &[u8], _mime_type: &str) -> Result<BarcodeResult, String> 
     parse_zbar_output(&stdout)
 }
 
-fn parse_zbar_output(output: &[u8]) -> Result<BarcodeResult, String> {
-    let output = std::str::from_utf8(output)
-        .map_err(|error| format!("ZBar returned invalid UTF-8: {error}"))?;
-    let mut seen = HashSet::new();
-    let mut codes = Vec::new();
-    for line in output.lines() {
-        let Some((code_type, data)) = line.split_once(':') else {
-            continue;
-        };
-        let item = DetectedCode {
-            code_type: code_type.trim().to_owned(),
-            data: data.to_owned(),
-        };
-        if !item.code_type.is_empty()
-            && !item.data.is_empty()
-            && seen.insert((item.code_type.clone(), item.data.clone()))
-        {
-            codes.push(item);
-        }
-    }
-    Ok(BarcodeResult { codes })
-}
-
 fn run_with_stdin(program: &str, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start {program}: {error}"))?;
     let mut stdin = child.stdin.take().ok_or("failed to open process stdin")?;
     let input = input.to_vec();
     let writer = thread::spawn(move || stdin.write_all(&input));
-    let (status, stdout, stderr) = collect_child_output(&mut child, PROCESS_TIMEOUT)?;
+    let collected = collect_child_output(&mut child, PROCESS_TIMEOUT);
+    let write_outcome = writer.join();
+    let (status, stdout, stderr) = collected?;
     // 先报告子进程自身的失败原因：子进程因坏图/坏参数提前退出时，stdin 写入端
     // 必然收到 Broken pipe——那是症状不是病因，真实原因在 stderr 里。
     if !status.success() {
@@ -471,8 +430,7 @@ fn run_with_stdin(program: &str, arguments: &[&str], input: &[u8]) -> Result<Vec
             String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    writer
-        .join()
+    write_outcome
         .map_err(|_| "media process stdin writer panicked".to_owned())?
         .map_err(|error| format!("failed to write media process stdin: {error}"))?;
     Ok(stdout)
@@ -484,33 +442,41 @@ fn collect_child_output(
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let stdout = child.stdout.take().ok_or("failed to open process stdout")?;
     let stderr = child.stderr.take().ok_or("failed to open process stderr")?;
-    let stdout_reader = thread::spawn(move || read_limited(stdout));
-    let stderr_reader = thread::spawn(move || read_limited(stderr));
+    let stdout_rx = spawn_limited_reader(stdout);
+    let stderr_rx = spawn_limited_reader(stderr);
     let status = match child
         .wait_timeout(timeout)
         .map_err(|error| format!("failed to wait for media process: {error}"))?
     {
         Some(status) => status,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // kill 关闭管道后 reader 线程随之结束；若输出已读满上限，说明真实
-            // 原因是输出超限（子进程写管道阻塞，并非真的超时），优先报超限。
-            for reader in [stdout_reader, stderr_reader] {
-                if let Ok(Err(error)) = reader.join() {
+            platform::terminate_child_process(child);
+            // 仅做有界等待，防止孤儿孙进程持管道写端拖死串行媒体处理线程。
+            for receiver in [stdout_rx, stderr_rx] {
+                if let Ok(Err(error)) = receiver.recv_timeout(TIMEOUT_READER_GRACE) {
                     return Err(error);
                 }
             }
             return Err("media processing timed out after 30 seconds".to_owned());
         }
     };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "media process stdout reader panicked".to_owned())??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "media process stderr reader panicked".to_owned())??;
+    let stdout = stdout_rx
+        .recv()
+        .map_err(|_| "media process stdout reader stopped".to_owned())??;
+    let stderr = stderr_rx
+        .recv()
+        .map_err(|_| "media process stderr reader stopped".to_owned())??;
     Ok((status, stdout, stderr))
+}
+
+fn spawn_limited_reader(
+    reader: impl Read + Send + 'static,
+) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(read_limited(reader));
+    });
+    receiver
 }
 
 fn read_limited(mut reader: impl Read) -> Result<Vec<u8>, String> {
@@ -531,46 +497,15 @@ fn read_limited(mut reader: impl Read) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_tesseract_words_and_rebuilds_lines() {
-        let tsv = b"level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
-5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.5\tHello\n\
-5\t1\t1\t1\t1\t2\t45\t20\t35\t12\t88.5\tworld\n\
-5\t1\t1\t1\t2\t1\t10\t40\t20\t12\t42.0\tnext\n";
-        let result = parse_tesseract_tsv(tsv, 50.0).expect("TSV 应可解析");
-
-        assert_eq!(result.full_text, "Hello world");
-        assert_eq!(result.words.len(), 2);
-        assert_eq!(result.average_confidence, 92.0);
-    }
-
-    #[test]
-    fn parses_and_deduplicates_zbar_output() {
-        let result = parse_zbar_output(
-            b"QR-Code:https://example.com:a\nCODE-128:1234\nQR-Code:https://example.com:a\n",
-        )
-        .expect("ZBar 输出应可解析");
-
-        assert_eq!(
-            result.codes,
-            vec![
-                DetectedCode {
-                    code_type: "QR-Code".to_owned(),
-                    data: "https://example.com:a".to_owned(),
-                },
-                DetectedCode {
-                    code_type: "CODE-128".to_owned(),
-                    data: "1234".to_owned(),
-                }
-            ]
-        );
-    }
+    use crate::media_parser::DetectedCode;
 
     #[test]
     fn rejects_unavailable_language_combinations() {
         let available = vec!["chi_sim".to_owned(), "eng".to_owned()];
-        assert!(validate_languages("eng+chi_sim", &available).is_ok());
+        assert_eq!(
+            validate_languages("eng+chi_sim+eng", &available).expect("重复语言应去重"),
+            "eng+chi_sim"
+        );
         assert!(validate_languages("eng+deu", &available).is_err());
         assert!(validate_languages("eng+", &available).is_err());
     }

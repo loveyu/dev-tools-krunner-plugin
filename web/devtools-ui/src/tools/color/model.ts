@@ -34,7 +34,7 @@ export function colorFromHex(value: string): ColorFormats | null {
 
 export function colorFromRgb(red: number, green: number, blue: number): ColorFormats {
   const channels = [red, green, blue].map((channel) =>
-    Math.round(Math.min(255, Math.max(0, channel))),
+    Math.round(Math.min(255, Math.max(0, Number.isFinite(channel) ? channel : 0))),
   );
   const [r = 0, g = 0, b = 0] = channels;
   const hex = `#${[r, g, b]
@@ -91,6 +91,35 @@ function rgbToHsl(red: number, green: number, blue: number): readonly [number, n
       : maximum === g
         ? (b - r) / delta + 2
         : (r - g) / delta + 4;
-  const hue = Math.round((rawHue * 60 + 360) % 360);
+  const hue = Math.round((rawHue * 60 + 360) % 360) % 360;
   return [hue, Math.round(saturation * 100), Math.round(lightness * 100)];
+}
+
+export type HsvColor = {
+  readonly hue: number;
+  readonly saturation: number;
+  readonly value: number;
+};
+
+/** 将 RGB (0-255) 反算为 HSV；无彩色（饱和度为 0）时保留 fallbackHue 避免色相滑块归零跳动。 */
+export function rgbToHsv(red: number, green: number, blue: number, fallbackHue = 0): HsvColor {
+  const r = Math.min(255, Math.max(0, Number.isFinite(red) ? red : 0)) / 255;
+  const g = Math.min(255, Math.max(0, Number.isFinite(green) ? green : 0)) / 255;
+  const b = Math.min(255, Math.max(0, Number.isFinite(blue) ? blue : 0)) / 255;
+  const maximum = Math.max(r, g, b);
+  const minimum = Math.min(r, g, b);
+  const delta = maximum - minimum;
+  const value = maximum;
+  const saturation = maximum === 0 ? 0 : delta / maximum;
+  if (delta === 0) {
+    return { hue: ((fallbackHue % 360) + 360) % 360, saturation, value };
+  }
+  const rawHue =
+    maximum === r
+      ? ((g - b) / delta) % 6
+      : maximum === g
+        ? (b - r) / delta + 2
+        : (r - g) / delta + 4;
+  const hue = Math.round((rawHue * 60 + 360) % 360) % 360;
+  return { hue, saturation, value };
 }

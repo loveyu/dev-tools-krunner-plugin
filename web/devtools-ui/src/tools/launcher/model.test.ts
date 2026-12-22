@@ -23,11 +23,11 @@ describe('matchLauncherQuery', () => {
     expect(matchLauncherQuery('true')).toEqual([]);
   });
 
-  it('支持命令别名和其后的文本载荷', () => {
-    expect(matchLauncherQuery('cv a=1 b=2')[0]?.action).toEqual({
+  it('支持命令别名和保留原始空白的文本载荷', () => {
+    expect(matchLauncherQuery('cv a=1   b=2')[0]?.action).toEqual({
       type: 'open-tool',
       tool: 'convert',
-      payload: 'a=1 b=2',
+      payload: 'a=1   b=2',
     });
     expect(matchLauncherQuery('qr')[0]?.id).toBe('barcode');
   });
@@ -36,13 +36,24 @@ describe('matchLauncherQuery', () => {
     expect(matchLauncherQuery('config')[0]?.action).toEqual({ type: 'open-settings' });
   });
 
-  it('空输入列出所有入口并支持前缀检索', () => {
+  it('空输入列出所有入口，前缀优先且不误匹配 i18n key', () => {
     expect(matchLauncherQuery('')).toHaveLength(11);
     expect(matchLauncherQuery('squ')[0]?.id).toBe('image-compress');
+    expect(matchLauncherQuery('col')[0]?.id).toBe('color');
+    expect(matchLauncherQuery('comp')[0]?.id).toBe('image-compress');
+    expect(matchLauncherQuery('ui')).toEqual([]);
+    expect(matchLauncherQuery('水印')[0]?.id).toBe('watermark');
+    expect(matchLauncherQuery('压缩')[0]?.id).toBe('image-compress');
+    expect(matchLauncherQuery('二維碼')[0]?.id).toBe('barcode');
     expect(matchLauncherQuery('图片')[0]?.id).toBe('image-compress');
     expect(matchLauncherQuery('watermarker')[0]?.id).toBe('watermark');
     expect(matchLauncherQuery('encrypt')[0]?.id).toBe('crypto');
     expect(matchLauncherQuery('exiftool')[0]?.id).toBe('metadata');
     expect(matchLauncherQuery('eyedropper')[0]?.id).toBe('color');
+    expect(matchLauncherQuery('code')[0]?.id).toBe('barcode');
+    expect(
+      matchLauncherQuery('palette', (key) => (key === 'color.title' ? 'Color Palette' : key))[0]
+        ?.id,
+    ).toBe('color');
   });
 });

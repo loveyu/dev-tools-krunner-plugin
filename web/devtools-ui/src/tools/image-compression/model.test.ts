@@ -36,7 +36,7 @@ describe('dimensions', () => {
 
   it('limits dimensions and total pixel count while preserving ratio', () => {
     expect(initialTargetDimensions(16_000, 8_000)).toEqual({ width: 8192, height: 4096 });
-    expect(initialTargetDimensions(8000, 8000)).toEqual({ width: 6325, height: 6325 });
+    expect(initialTargetDimensions(8000, 8000)).toEqual({ width: 6324, height: 6324 });
     expect(containedDimensions(4000, 2000, 1000, 1000)).toEqual({
       width: 1000,
       height: 500,
@@ -66,10 +66,15 @@ describe('compression presentation helpers', () => {
     expect(encoderQuality(200)).toBe(1);
   });
 
-  it('chooses a browser output type', () => {
+  it('chooses a browser output type with fallback for unsupported WebP', () => {
     expect(defaultOutputType('image/jpeg')).toBe('image/jpeg');
     expect(defaultOutputType('image/webp')).toBe('image/webp');
     expect(defaultOutputType('image/png')).toBe('image/webp');
+    expect(defaultOutputType('image/png', ['image/jpeg', 'image/png'])).toBe('image/png');
+    expect(defaultOutputType('image/png', ['image/jpeg'])).toBe('image/jpeg');
+    expect(defaultOutputType('image/png', [])).toBe('image/jpeg');
+    expect(defaultOutputType('image/jpeg', ['image/png'])).toBe('image/png');
+    expect(defaultOutputType('image/jpeg', [])).toBe('image/png');
   });
 
   it('builds stable output filenames for every format', () => {

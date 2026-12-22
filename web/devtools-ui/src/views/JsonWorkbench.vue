@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { NAlert, NButton, NButtonGroup, NCard, NEmpty, NInput, NTag, useMessage } from 'naive-ui';
 
 import CodeEditor from '../components/CodeEditor.vue';
 import JsonTreeNode from '../components/JsonTreeNode.vue';
 import { useI18n } from '../i18n/runtime';
-import { postRequest } from '../ipc/bridge';
+import { copyText } from '../ipc/clipboard';
 import type { JsonValue } from '../tools/json/model';
 import {
   buildJsonTree,
@@ -31,7 +31,27 @@ type OutputMode = 'formatted' | 'minified';
 const message = useMessage();
 const { t } = useI18n();
 const search = ref<string>('');
+const debouncedSearch = ref<string>('');
 const outputMode = ref<OutputMode>('formatted');
+const payloadVersion = ref<number>(0);
+const MAX_AUTO_EXPAND_MATCHES = 200;
+let searchTimer: number | null = null;
+
+watch(search, (next) => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+  if (next.trim() === '') {
+    debouncedSearch.value = '';
+    return;
+  }
+  searchTimer = window.setTimeout(() => {
+    debouncedSearch.value = next;
+  }, 180);
+});
+
+onBeforeUnmount(() => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+});
+
 // OpenTool 是 session 总线公开接口，payload 可能不是合法 JSON；
 // computed 求值抛错会打断渲染，这里兜底为 null 并单独提示。
 const value = computed<{ readonly data: JsonValue | null; readonly error: string | null }>(() => {
@@ -43,10 +63,14 @@ const value = computed<{ readonly data: JsonValue | null; readonly error: string
 });
 const tree = computed(() => (value.value.data === null ? null : buildJsonTree(value.value.data)));
 const filteredTree = computed(() =>
-  tree.value === null ? null : filterJsonTree(tree.value, search.value),
+  tree.value === null ? null : filterJsonTree(tree.value, debouncedSearch.value),
 );
 const matchCount = computed(() =>
-  tree.value === null ? 0 : countMatches(tree.value, search.value),
+  tree.value === null ? 0 : countMatches(tree.value, debouncedSearch.value),
+);
+// 避免在 1-2 MiB 大 JSON 上搜索 `$` 等广泛命中的关键字时一次性展开数万 DOM 节点造成卡顿。
+const shouldForceOpen = computed(
+  () => debouncedSearch.value.trim().length > 0 && matchCount.value <= MAX_AUTO_EXPAND_MATCHES,
 );
 const output = computed(() => {
   const data = value.value.data;
@@ -57,13 +81,16 @@ const output = computed(() => {
 watch(
   () => props.payload,
   () => {
+    payloadVersion.value += 1;
     search.value = '';
+    debouncedSearch.value = '';
     outputMode.value = 'formatted';
   },
 );
 
-function copyOutput(): void {
-  if (postRequest({ type: 'clipboardWrite', text: output.value })) {
+async function copyOutput(): Promise<void> {
+  if (value.value.data === null) return;
+  if (await copyText(output.value)) {
     message.success(t('ui.currentJsonCopied'));
   } else {
     message.error(t('ui.clipboardIpcIsUnavailable'));
@@ -75,24 +102,30 @@ function copyOutput(): void {
   <main class="workbench">
     <header class="workbench__toolbar">
       <div>
-        <h1>JSON Workbench</h1>
+        <h1>{{ t('ui.jsonWorkbench') }}</h1>
         <p>{{ t('ui.parsedLocallyClipboardContentIsNeverUploaded') }}</p>
       </div>
       <NButtonGroup>
         <NButton
+          :disabled="value.data === null"
           :type="outputMode === 'formatted' ? 'primary' : 'default'"
           @click="outputMode = 'formatted'"
         >
           {{ t('ui.format') }}
         </NButton>
         <NButton
+          :disabled="value.data === null"
           :type="outputMode === 'minified' ? 'primary' : 'default'"
           @click="outputMode = 'minified'"
         >
           {{ t('ui.minify') }}
         </NButton>
-        <NButton type="primary" secondary @click="copyOutput">{{ t('ui.copy') }}</NButton>
-        <NButton secondary @click="emit('convert', output)">{{ t('ui.dataConversion') }}</NButton>
+        <NButton :disabled="value.data === null" type="primary" secondary @click="copyOutput">
+          {{ t('ui.copy') }}
+        </NButton>
+        <NButton :disabled="value.data === null" secondary @click="emit('convert', output)">
+          {{ t('ui.dataConversion') }}
+        </NButton>
       </NButtonGroup>
     </header>
 
@@ -108,7 +141,12 @@ function copyOutput(): void {
     <section class="workbench__content">
       <NCard class="workbench__panel" :title="t('ui.treeView')" :bordered="false">
         <ul v-if="filteredTree !== null" class="workbench__tree">
-          <JsonTreeNode :node="filteredTree" />
+          <JsonTreeNode
+            :key="payloadVersion"
+            :depth="0"
+            :force-open="shouldForceOpen"
+            :node="filteredTree"
+          />
         </ul>
         <NEmpty v-else :description="t('ui.noMatchingJsonNodes')" />
       </NCard>
@@ -126,9 +164,9 @@ function copyOutput(): void {
 
 <style scoped lang="scss">
 .workbench {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--page-gap);
-  grid-template-rows: auto auto minmax(0, 1fr);
   height: var(--app-viewport-height);
   min-height: 0;
   overflow: auto;
@@ -170,6 +208,7 @@ function copyOutput(): void {
 
   &__content {
     display: grid;
+    flex: 1 1 0;
     gap: 1rem;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     min-height: 0;

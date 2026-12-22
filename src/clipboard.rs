@@ -1,8 +1,10 @@
-use std::io;
+use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use devtools_core::MAX_TEXT_BYTES;
 
 /// 单个剪贴板子进程的等待上限。
 ///
@@ -11,6 +13,8 @@ use std::time::{Duration, Instant};
 /// 因此超时必须远小于该值；超时视为失败并回落下一级读取方式。
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// 剪贴板单次读取字节硬上限（留出 1 字节用于检测超限），防止大剪贴板撑爆 Runner 内存。
+const MAX_CLIPBOARD_READ_BYTES: usize = MAX_TEXT_BYTES + 1;
 
 /// 读取 KDE 文本剪贴板。优先使用 Klipper D-Bus，失败时按显示后端回落。
 pub fn read_text() -> io::Result<String> {
@@ -20,10 +24,18 @@ pub fn read_text() -> io::Result<String> {
         "/klipper",
         "org.kde.klipper.klipper.getClipboardContents",
     ]);
-    if let Ok(output) = run_with_timeout(klipper, READ_TIMEOUT) {
-        if output.status.success() {
-            return output_text(output);
+    match run_with_timeout(klipper, READ_TIMEOUT) {
+        Ok(output) if output.status.success() => {
+            // qdbus6 会在返回值末尾固定追加单个 '\n'，剥离它以保持与 wl-paste --no-newline 一致。
+            let mut text = output_text(output)?;
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            return Ok(text);
         }
+        // 超限或非 UTF-8 属于剪贴板内容本身无效，直接返回避免再走 wl-paste/xclip 重复读取 2 MiB。
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+        Ok(_) | Err(_) => {}
     }
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -72,6 +84,12 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Outpu
 
     let stdout = finish_reader(stdout_reader)?;
     let stderr = finish_reader(stderr_reader)?;
+    if stdout.len() > MAX_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("clipboard text exceeds {MAX_TEXT_BYTES} bytes"),
+        ));
+    }
     Ok(Output {
         status,
         stdout,
@@ -79,13 +97,14 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Outpu
     })
 }
 
-/// 排水一根子进程管道；进程退出或被 kill 关闭管道后线程自然结束。
-fn spawn_reader(pipe: impl std::io::Read + Send + 'static) -> ReaderHandle {
+/// 有界排水一根子进程管道；超过上限即停止读入，避免大剪贴板导致 Runner OOM。
+fn spawn_reader(pipe: impl Read + Send + 'static) -> ReaderHandle {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut buffer = Vec::new();
-        let mut pipe = pipe;
-        let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+        let _ = pipe
+            .take(MAX_CLIPBOARD_READ_BYTES as u64)
+            .read_to_end(&mut buffer);
         let _ = sender.send(buffer);
     });
     ReaderHandle { receiver }

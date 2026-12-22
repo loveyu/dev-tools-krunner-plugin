@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { NAlert, NButton, NCard, NSelect, NSpin, NTag, useMessage } from 'naive-ui';
 
 import CodeEditor from '../components/CodeEditor.vue';
-import { postRequest } from '../ipc/bridge';
+import { copyText } from '../ipc/clipboard';
 import { useI18n } from '../i18n/runtime';
 import { executeNativeConversion } from '../ipc/native-converter';
 import { languageOfFormat } from '../tools/editor/languages';
@@ -62,9 +62,15 @@ const phpLabel = computed(() =>
     : `PHP ${props.capabilities.phpVersion}`,
 );
 
+// 转换请求序号必须声明在 immediate watch 之前，防止首次挂载触发 TDZ ReferenceError。
+let conversionSequence = 0;
+
 watch(
   () => props.activation,
   () => {
+    // 无条件递增序号并清除旧加载态，避免在途异步转换被空载荷重激活时卡死或污染新会话。
+    conversionSequence += 1;
+    busy.value = false;
     sourceText.value = props.payload;
     sourceFormat.value =
       props.sourceHint !== null && availableSources.value.has(props.sourceHint)
@@ -73,14 +79,12 @@ watch(
     targetFormat.value = 'json';
     outputText.value = '';
     error.value = null;
-    void runConversion();
+    if (props.payload.trim() !== '') {
+      void runConversion();
+    }
   },
   { immediate: true },
 );
-
-// 转换请求序号：并发触发（连点按钮/切页重入）时，仅最新一次允许写回结果，
-// 防止慢的旧转换（如 PHP 最长数秒）后到并覆盖新结果。
-let conversionSequence = 0;
 
 async function runConversion(): Promise<void> {
   const sequence = (conversionSequence += 1);
@@ -112,30 +116,40 @@ function detectSource(): void {
   void runConversion();
 }
 
+function resolveExchangeSource(format: FormatId): FormatId | null {
+  const definition = definitionOf(format);
+  if (definition.canParse && isDefinitionAvailable(definition)) return format;
+  // 对齐 tools-console：单向目标如 json-min 交换回来源时自动回落为 json-deep。
+  if (format.startsWith('json') && availableSources.value.has('json-deep')) return 'json-deep';
+  return null;
+}
+
+function resolveExchangeTarget(format: FormatId): FormatId | null {
+  const definition = definitionOf(format);
+  if (definition.canStringify && isDefinitionAvailable(definition)) return format;
+  if (format.startsWith('json')) return 'json';
+  return null;
+}
+
 function exchangeData(): void {
-  const nextSource = definitionOf(targetFormat.value);
-  const nextTarget = definitionOf(sourceFormat.value);
-  if (
-    outputText.value === '' ||
-    !nextSource.canParse ||
-    !nextTarget.canStringify ||
-    !isDefinitionAvailable(nextSource) ||
-    !isDefinitionAvailable(nextTarget)
-  ) {
+  const nextSourceId = resolveExchangeSource(targetFormat.value);
+  const nextTargetId = resolveExchangeTarget(sourceFormat.value);
+  if (outputText.value === '' || nextSourceId === null || nextTargetId === null) {
     message.warning(t('ui.thisFormatPairCannotBeSwapped'));
     return;
   }
+  conversionSequence += 1;
+  busy.value = false;
   const previousSourceText = sourceText.value;
   sourceText.value = outputText.value;
   outputText.value = previousSourceText;
-  const previousSourceFormat = sourceFormat.value;
-  sourceFormat.value = targetFormat.value;
-  targetFormat.value = previousSourceFormat;
+  sourceFormat.value = nextSourceId;
+  targetFormat.value = nextTargetId;
   error.value = null;
 }
 
-function copyOutput(): void {
-  if (postRequest({ type: 'clipboardWrite', text: outputText.value })) {
+async function copyOutput(): Promise<void> {
+  if (await copyText(outputText.value)) {
     message.success(t('ui.conversionResultCopied'));
   } else {
     message.error(t('ui.clipboardIpcIsUnavailable'));
@@ -155,8 +169,9 @@ function toSelectOption(definition: FormatDefinition): {
   readonly disabled: boolean;
 } {
   const available = isDefinitionAvailable(definition);
+  const label = t(definition.label);
   return {
-    label: available ? t(definition.label) : `${t(definition.label)}（${t('ui.requiresPhpCli')}）`,
+    label: available ? label : t('convert.labelRequiresPhp', { label }),
     value: definition.id,
     disabled: !available,
   };
@@ -177,7 +192,9 @@ function toSelectOption(definition: FormatDefinition): {
       </div>
       <!-- 主操作放头部：页面底部长时间无人注视，放那里容易被忽略。 -->
       <div class="converter__header-actions">
-        <NButton @click="exchangeData">{{ t('ui.swap') }}</NButton>
+        <NButton :disabled="busy || outputText === ''" @click="exchangeData">
+          {{ t('ui.swap') }}
+        </NButton>
         <NButton :loading="busy" type="primary" @click="runConversion">
           {{ t('ui.convert') }}
         </NButton>

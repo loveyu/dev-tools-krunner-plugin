@@ -1,43 +1,32 @@
-import { postRequest } from './bridge';
+import { createNativeChannel } from './native-channel';
 import type { ColorPickResultDetail } from './types';
 import type { PickedColor } from '../tools/color/model';
 
-type PendingRequest = {
-  readonly resolve: (value: PickedColor | null) => void;
-  readonly reject: (reason: Error) => void;
-  readonly timeout: number;
-};
-
-const pending = new Map<string, PendingRequest>();
-let nextRequestId = 0;
-
-window.addEventListener('devtools:color-pick-result', handleColorResult);
+const colorChannel = createNativeChannel<ColorPickResultDetail, PickedColor | null>({
+  eventName: 'devtools:color-pick-result',
+  idPrefix: 'color',
+  timeoutMs: 120_000,
+  timeoutErrorKey: 'ipc.errors.colorPickTimeout',
+  unavailableErrorKey: 'ipc.errors.colorPickUnavailable',
+  isDetail: isColorResult,
+  handleDetail(detail, resolve, reject) {
+    if (detail.error !== null) reject(new Error(detail.error));
+    else resolve(detail.cancelled ? null : detail.color);
+  },
+});
 
 export function pickScreenColor(): Promise<PickedColor | null> {
-  return new Promise((resolve, reject) => {
-    const requestId = `color-${String(nextRequestId)}`;
-    nextRequestId += 1;
-    const timeout = window.setTimeout(() => {
-      pending.delete(requestId);
-      reject(new Error('ipc.errors.colorPickTimeout'));
-    }, 120_000);
-    pending.set(requestId, { resolve, reject, timeout });
-    if (!postRequest({ type: 'colorPick', requestId })) {
-      window.clearTimeout(timeout);
-      pending.delete(requestId);
-      reject(new Error('ipc.errors.colorPickUnavailable'));
-    }
-  });
+  return colorChannel.send((requestId) => ({ type: 'colorPick', requestId }));
 }
 
-function handleColorResult(event: Event): void {
-  if (!(event instanceof CustomEvent) || !isColorResult(event.detail)) return;
-  const request = pending.get(event.detail.requestId);
-  if (request === undefined) return;
-  window.clearTimeout(request.timeout);
-  pending.delete(event.detail.requestId);
-  if (event.detail.error !== null) request.reject(new Error(event.detail.error));
-  else request.resolve(event.detail.cancelled ? null : event.detail.color);
+function isPickedColor(value: unknown): value is PickedColor {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate['red'] === 'number' &&
+    typeof candidate['green'] === 'number' &&
+    typeof candidate['blue'] === 'number'
+  );
 }
 
 function isColorResult(detail: unknown): detail is ColorPickResultDetail {
@@ -45,7 +34,7 @@ function isColorResult(detail: unknown): detail is ColorPickResultDetail {
   const candidate = detail as Record<string, unknown>;
   return (
     typeof candidate['requestId'] === 'string' &&
-    (candidate['color'] === null || typeof candidate['color'] === 'object') &&
+    (candidate['color'] === null || isPickedColor(candidate['color'])) &&
     typeof candidate['cancelled'] === 'boolean' &&
     (candidate['error'] === null || typeof candidate['error'] === 'string')
   );

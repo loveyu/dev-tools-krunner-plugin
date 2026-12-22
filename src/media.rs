@@ -14,9 +14,16 @@ pub const CRYPTO_MATCH_ID: &str = "crypto:open";
 pub const METADATA_MATCH_ID: &str = "metadata:open";
 pub const COLOR_MATCH_ID: &str = "color:open";
 
-/// 根据 OCR、条形码、二维码、图片压缩、图片编辑和图片水印触发词构造页面入口。
-pub fn match_for_query(query: &str) -> Option<KMatch> {
-    let tool = tool_for_query(query)?;
+/// 根据触发词返回所有匹配的媒体/Web 工具入口，避免共享前缀（如 `image` / `img`）互相遮蔽。
+pub fn matches_for_query(query: &str) -> Vec<KMatch> {
+    tools_for_query(query)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, tool)| build_tool_match(tool, 1.0 - 0.02 * index as f64))
+        .collect()
+}
+
+fn build_tool_match(tool: &str, relevance: f64) -> Option<KMatch> {
     let (id, title, icon, subtext) = match tool {
         "ocr" => (
             OCR_MATCH_ID,
@@ -77,7 +84,7 @@ pub fn match_for_query(query: &str) -> Option<KMatch> {
         title.to_owned(),
         icon.to_owned(),
         CATEGORY_RELEVANCE,
-        1.0,
+        relevance,
         properties,
     ))
 }
@@ -119,49 +126,57 @@ pub fn open_tool(match_id: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn tool_for_query(query: &str) -> Option<&'static str> {
+fn tools_for_query(query: &str) -> Vec<&'static str> {
     let query = query.trim().to_ascii_lowercase();
+    let mut matched = Vec::new();
     if query == "ocr" || (query.len() >= 2 && "ocr".starts_with(&query)) {
-        return Some("ocr");
+        matched.push("ocr");
     }
     if matches!(query.as_str(), "bar" | "qr")
         || (query.len() >= 2 && ("barcode".starts_with(&query) || "qrcode".starts_with(&query)))
     {
-        return Some("barcode");
+        matched.push("barcode");
     }
     if query == "compress"
         || query == "squoosh"
         || (query.len() >= 3
-            && ("image-compress".starts_with(&query)
-                || "compress-image".starts_with(&query)
-                || "imgcompress".starts_with(&query)))
+            && ["squoosh", "image-compress", "compress-image", "imgcompress"]
+                .iter()
+                .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("image-compress");
+        matched.push("image-compress");
     }
     if query == "editor"
         || (query.len() >= 3
-            && ("image-editor".starts_with(&query)
-                || "edit-image".starts_with(&query)
-                || "imageedit".starts_with(&query)
-                || "imgedit".starts_with(&query)))
+            && [
+                "editor",
+                "image-editor",
+                "edit-image",
+                "imageedit",
+                "imgedit",
+            ]
+            .iter()
+            .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("image-editor");
+        matched.push("image-editor");
     }
     if matches!(query.as_str(), "watermark" | "wm")
         || (query.len() >= 3
-            && ("watermark".starts_with(&query) || "image-watermark".starts_with(&query)))
+            && ["watermark", "image-watermark"]
+                .iter()
+                .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("watermark");
+        matched.push("watermark");
     }
     if matches!(
         query.as_str(),
         "crypto" | "encrypt" | "decrypt" | "cipher" | "aes"
     ) || (query.len() >= 3
-        && ["crypto", "encrypt", "decrypt", "cipher"]
+        && ["crypto", "encrypt", "decrypt", "cipher", "aes"]
             .iter()
             .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("crypto");
+        matched.push("crypto");
     }
     if matches!(query.as_str(), "exif" | "metadata" | "mediainfo")
         || (query.len() >= 3
@@ -169,7 +184,7 @@ fn tool_for_query(query: &str) -> Option<&'static str> {
                 .iter()
                 .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("metadata");
+        matched.push("metadata");
     }
     if matches!(query.as_str(), "color" | "colour" | "picker" | "eyedropper")
         || (query.len() >= 3
@@ -177,9 +192,14 @@ fn tool_for_query(query: &str) -> Option<&'static str> {
                 .iter()
                 .any(|keyword| keyword.starts_with(&query)))
     {
-        return Some("color");
+        matched.push("color");
     }
-    None
+    matched
+}
+
+#[cfg(test)]
+fn match_for_query(query: &str) -> Option<KMatch> {
+    matches_for_query(query).into_iter().next()
 }
 
 #[cfg(test)]
@@ -248,6 +268,7 @@ mod tests {
     fn matches_image_editor_aliases() {
         for query in [
             "editor",
+            "edito",
             "image-editor",
             "edi",
             "edit-image",

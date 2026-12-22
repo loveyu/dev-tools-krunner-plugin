@@ -150,9 +150,15 @@ export function splitWatermarkLines(text: string): readonly string[] {
   return lines.slice(first, last + 1);
 }
 
+/** 单次平铺最大水印格点数上限，防止极端大图 + 极小水印冻结渲染线程。 */
+export const MAX_TILE_COUNT = 4000;
+const MIN_TILE_STEP_PX = 12;
+const MIN_TILE_STEP_RATIO = 0.25;
+
 /**
  * 计算平铺网格原点（画布中心坐标系）。旋转后需要覆盖的对角半径外加一个水印块。
- * 间隔允许为负（重叠平铺）；水印尺寸加间隔小于等于 1 px 时钳到 1 px，避免死循环。
+ * 间隔允许为负（重叠平铺），但步长会按水印尺寸设安全下限并做格点总数保护，防止死循环或冻结；
+ * 偏移量按步长周期归一化，确保无论偏移多大都能完整铺满整张画布。
  */
 export function createTileOrigins(
   canvasWidth: number,
@@ -163,6 +169,7 @@ export function createTileOrigins(
   gapY: number,
   offsetX: number,
   offsetY: number,
+  scale = 1,
 ): readonly TileOrigin[] {
   const values = [canvasWidth, canvasHeight, markWidth, markHeight];
   if (values.some((value) => !Number.isFinite(value) || value <= 0)) {
@@ -174,14 +181,27 @@ export function createTileOrigins(
 
   const radius =
     Math.ceil(Math.hypot(canvasWidth, canvasHeight) / 2) + Math.max(markWidth, markHeight);
-  const stepX = Math.max(1, markWidth + gapX);
-  const stepY = Math.max(1, markHeight + gapY);
-  // 起点向左上取整到网格格点，保证 (offsetX, offsetY) 始终是网格中的一个原点。
-  const startX = -Math.ceil(radius / stepX) * stepX + offsetX;
-  const startY = -Math.ceil(radius / stepY) * stepY + offsetY;
+  const minStep = Math.max(1, MIN_TILE_STEP_PX * scale);
+  let stepX = Math.max(minStep, markWidth * MIN_TILE_STEP_RATIO, markWidth + gapX);
+  let stepY = Math.max(minStep, markHeight * MIN_TILE_STEP_RATIO, markHeight + gapY);
+
+  // 循环区间会多出边界余量（每维至多 +4），按实际最大格点数迭代放大步长，
+  // 既防止卡死主线程，也确保整张画布均匀覆盖不会在底部出现无水印截断带。
+  const span = radius * 2;
+  while ((Math.ceil(span / stepX) + 4) * (Math.ceil(span / stepY) + 4) > MAX_TILE_COUNT) {
+    const actualCount = (Math.ceil(span / stepX) + 4) * (Math.ceil(span / stepY) + 4);
+    const boost = Math.max(1.05, Math.sqrt(actualCount / MAX_TILE_COUNT));
+    stepX *= boost;
+    stepY *= boost;
+  }
+
+  const normalizedOffsetX = ((offsetX % stepX) + stepX) % stepX;
+  const normalizedOffsetY = ((offsetY % stepY) + stepY) % stepY;
+  const startX = -(Math.ceil(radius / stepX) + 1) * stepX + normalizedOffsetX;
+  const startY = -(Math.ceil(radius / stepY) + 1) * stepY + normalizedOffsetY;
   const origins: TileOrigin[] = [];
-  for (let y = startY; y <= radius; y += stepY) {
-    for (let x = startX; x <= radius; x += stepX) {
+  for (let y = startY; y <= radius + stepY; y += stepY) {
+    for (let x = startX; x <= radius + stepX; x += stepX) {
       origins.push({ x, y });
     }
   }

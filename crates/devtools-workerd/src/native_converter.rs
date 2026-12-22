@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -9,19 +9,30 @@ use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
 use wait_timeout::ChildExt;
 
+use crate::platform;
 use crate::UserEvent;
 
 const PHP_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(500);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUEUE_DEPTH: usize = 8;
 
 const PHP_SCRIPT: &str = r#"
-function reject_objects(mixed $value): void {
+function reject_objects(mixed $value, int $depth = 0, int &$visited = 0): void {
+    if ($depth > 512) {
+        throw new RuntimeException('PHP data exceeds maximum nesting depth');
+    }
+    $visited++;
+    if ($visited > 100000) {
+        throw new RuntimeException('PHP data exceeds maximum traversal node limit');
+    }
     if (is_object($value) || is_resource($value)) {
         throw new RuntimeException('PHP objects and resources are not supported');
     }
     if (is_array($value)) {
         foreach ($value as $item) {
-            reject_objects($item);
+            reject_objects($item, $depth + 1, $visited);
         }
     }
 }
@@ -53,7 +64,7 @@ if ($direction === 'parse' && $format === 'php-serialize') {
         throw new ErrorException($message, 0, $severity);
     });
     try {
-        $value = unserialize($input, ['allowed_classes' => false]);
+        $value = unserialize($input, ['allowed_classes' => false, 'max_depth' => 512]);
     } finally {
         restore_error_handler();
     }
@@ -162,7 +173,7 @@ struct NativeConversionJob {
 /// 把可能阻塞的 CLI 转换放到独立线程，避免卡住 GTK/WebView 事件循环。
 pub struct NativeConverter {
     capabilities: ConverterCapabilities,
-    sender: Sender<NativeConversionJob>,
+    sender: SyncSender<NativeConversionJob>,
 }
 
 impl NativeConverter {
@@ -182,7 +193,7 @@ impl NativeConverter {
             php_version,
         };
         let php_available = capabilities.php_version.is_some();
-        let (sender, receiver) = mpsc::channel::<NativeConversionJob>();
+        let (sender, receiver) = mpsc::sync_channel::<NativeConversionJob>(MAX_QUEUE_DEPTH);
         thread::Builder::new()
             .name("native-converter".to_owned())
             .spawn(move || {
@@ -230,25 +241,52 @@ impl NativeConverter {
             ));
         }
         self.sender
-            .send(NativeConversionJob {
+            .try_send(NativeConversionJob {
                 request_id,
                 format,
                 direction,
                 payload,
             })
-            .map_err(|_| "native converter is unavailable".to_owned())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "native converter queue is busy".to_owned(),
+                TrySendError::Disconnected(_) => "native converter is unavailable".to_owned(),
+            })
     }
 }
 
 fn detect_php_version() -> Option<String> {
-    let output = Command::new("php")
-        .args(["-n", "-r", "echo PHP_VERSION;"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut command = Command::new("php");
+    // PHP_SCRIPT 依赖 PHP 8.1+ 的 `never` 返回类型与 `array_is_list()`，低于 8.1 视为不可用。
+    command
+        .args([
+            "-n",
+            "-r",
+            "if (PHP_VERSION_ID >= 80100) { echo PHP_VERSION; }",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(256).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let status = match child.wait_timeout(PROBE_TIMEOUT).ok()? {
+        Some(status) => status,
+        None => {
+            platform::terminate_child_process(&mut child);
+            return None;
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let version = String::from_utf8(output.stdout).ok()?;
+    let stdout = rx.recv_timeout(TIMEOUT_READER_GRACE).ok()?;
+    let version = String::from_utf8(stdout).ok()?;
     let version = version.trim();
     (!version.is_empty()).then(|| version.to_owned())
 }
@@ -258,7 +296,8 @@ fn run_php(
     direction: ConversionDirection,
     format: NativeFormat,
 ) -> Result<String, String> {
-    let mut child = Command::new("php")
+    let mut command = Command::new("php");
+    command
         .args([
             "-n",
             "-d",
@@ -271,7 +310,9 @@ fn run_php(
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start PHP CLI: {error}"))?;
 
@@ -281,8 +322,8 @@ fn run_php(
 
     let stdout = child.stdout.take().ok_or("failed to open PHP stdout")?;
     let stderr = child.stderr.take().ok_or("failed to open PHP stderr")?;
-    let stdout_reader = thread::spawn(move || read_limited(stdout));
-    let stderr_reader = thread::spawn(move || read_limited(stderr));
+    let stdout_rx = spawn_limited_reader(stdout);
+    let stderr_rx = spawn_limited_reader(stderr);
 
     let status = match child
         .wait_timeout(PHP_TIMEOUT)
@@ -290,12 +331,11 @@ fn run_php(
     {
         Some(status) => status,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // kill 关闭管道后 reader 线程随之结束；若输出已读满上限，说明真实
-            // 原因是输出超限（子进程写管道阻塞，并非真的超时），优先报超限。
-            for reader in [stdout_reader, stderr_reader] {
-                if let Ok(Err(error)) = reader.join() {
+            platform::terminate_child_process(&mut child);
+            let _ = writer.join();
+            // 仅做有界等待，防止孤儿孙进程继续持有管道写端拖死串行转换线程。
+            for receiver in [stdout_rx, stderr_rx] {
+                if let Ok(Err(error)) = receiver.recv_timeout(TIMEOUT_READER_GRACE) {
                     return Err(error);
                 }
             }
@@ -303,12 +343,13 @@ fn run_php(
         }
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "PHP stdout reader panicked".to_owned())??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "PHP stderr reader panicked".to_owned())??;
+    let stdout = stdout_rx
+        .recv()
+        .map_err(|_| "PHP stdout reader stopped".to_owned())??;
+    let stderr = stderr_rx
+        .recv()
+        .map_err(|_| "PHP stderr reader stopped".to_owned())??;
+    let write_outcome = writer.join();
     // 先报告子进程自身的失败原因：PHP 提前退出时 stdin 写入端的 Broken pipe
     // 是症状不是病因，真实原因在 stderr 里。
     if !status.success() {
@@ -317,12 +358,21 @@ fn run_php(
             String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    writer
-        .join()
+    write_outcome
         .map_err(|_| "PHP stdin writer panicked".to_owned())?
         .map_err(|error| format!("failed to write PHP stdin: {error}"))?;
 
     String::from_utf8(stdout).map_err(|error| format!("PHP returned invalid UTF-8: {error}"))
+}
+
+fn spawn_limited_reader(
+    reader: impl Read + Send + 'static,
+) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(read_limited(reader));
+    });
+    receiver
 }
 
 fn read_limited(mut reader: impl Read) -> Result<Vec<u8>, String> {
@@ -380,5 +430,28 @@ mod tests {
         .expect("PHP 数组应可输出");
         assert!(output.starts_with("[\n"));
         assert!(output.contains("'a' => ["));
+    }
+
+    #[test]
+    fn php_reference_dag_bomb_is_rejected_quickly() {
+        if detect_php_version().is_none() {
+            return;
+        }
+        // 构造 22 层共享引用 DAG（2^22 > 4_000_000 访问节点），应快速命中节点上限而非超时。
+        let mut payload = String::from("a:2:{i:0;i:1;i:1;i:2;}");
+        for depth in 0..22usize {
+            let ref_id = depth * 3 + 2;
+            payload = format!("a:2:{{i:0;{payload}i:1;R:{ref_id};}}");
+        }
+        let result = run_php(
+            &payload,
+            ConversionDirection::Parse,
+            NativeFormat::Serialize,
+        );
+        let error = result.expect_err("引用炸弹应被节点上限拒绝");
+        assert!(
+            error.contains("traversal node limit") || error.contains("PHP CLI failed"),
+            "意外错误: {error}"
+        );
     }
 }

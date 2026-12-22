@@ -161,11 +161,9 @@ function deepDecode(value: DataValue, depth = 0): DataValue {
 }
 
 function looksLikeJsonValue(text: string): boolean {
-  return (
-    /^[{["]/.test(text) ||
-    /^(?:true|false|null)$/.test(text) ||
-    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text)
-  );
+  // 仅对嵌套 JSON 对象、数组或带引号字符串递归解码，避免把 64 位长整数 ID（如雪花 ID）
+  // 或普通字符串 "true" 强转为 Number/Boolean 导致静默精度丢失。
+  return /^[{["]/.test(text);
 }
 
 function stringifyJsValue(value: DataValue, depth: number): string {
@@ -208,8 +206,9 @@ function parseXml(text: string): DataValue {
     ignoreAttributes: false,
     parseAttributeValue: true,
     parseTagValue: true,
-    processEntities: false,
-    trimValues: false,
+    // 已在前置检查中拦截 DOCTYPE，开启标准内置 XML 实体解码与空白修剪，避免 #text 污染。
+    processEntities: true,
+    trimValues: true,
   });
   return normalizeValue(parser.parse(text) as unknown);
 }
@@ -221,7 +220,7 @@ function stringifyXml(value: DataValue): string {
   const builder = new XMLBuilder({
     format: true,
     ignoreAttributes: false,
-    processEntities: false,
+    processEntities: true,
     suppressEmptyNode: false,
   });
   const output: unknown = builder.build(mutableValue(value));
@@ -248,15 +247,22 @@ function parseTable(text: string, delimiter: ',' | '\t'): DataValue {
   if (error !== undefined) {
     throw new Error('convert.errors.tableParseFailed', { cause: error });
   }
+  // Papa.parse 对普通对象写 row['__proto__'] 不产生自有属性，必须在表头阶段显式拦截危险键名。
+  for (const field of result.meta.fields ?? []) {
+    assertSafeKey(field);
+  }
   return normalizeValue(result.data);
 }
 
 function stringifyTable(value: DataValue, delimiter: ',' | '\t'): string {
   let rows: unknown[];
   if (isDataArray(value)) {
-    rows = value.map((item) => mutableValue(item));
+    if (value.some((item) => !isDataObject(item))) {
+      throw new Error('convert.errors.tableUnsupportedInput');
+    }
+    rows = value.map((item) => flattenRow(mutableValue(item) as Record<string, unknown>));
   } else if (isDataObject(value)) {
-    rows = [mutableValue(value)];
+    rows = [flattenRow(mutableValue(value) as Record<string, unknown>)];
   } else {
     throw new Error('convert.errors.tableRequiresArrayOrObject');
   }
@@ -265,6 +271,14 @@ function stringifyTable(value: DataValue, delimiter: ',' | '\t'): string {
     escapeFormulae: true,
     newline: '\n',
   });
+}
+
+function flattenRow(row: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(row)) {
+    result[key] = typeof item === 'object' && item !== null ? JSON.stringify(item) : item;
+  }
+  return result;
 }
 
 function parseIni(text: string): DataValue {
@@ -305,8 +319,9 @@ function parseIni(text: string): DataValue {
 
 function parseIniScalar(value: string): DataValue {
   if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
   ) {
     return value.slice(1, -1);
   }
@@ -318,7 +333,7 @@ function parseIniScalar(value: string): DataValue {
   }
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) {
     const number = Number(value);
-    if (Number.isSafeInteger(number) || !Number.isInteger(number)) {
+    if (Number.isFinite(number) && (Number.isSafeInteger(number) || !Number.isInteger(number))) {
       return number;
     }
   }
@@ -327,7 +342,7 @@ function parseIniScalar(value: string): DataValue {
 
 function queryCodec(format: 'RFC1738' | 'RFC3986'): WebCodec {
   return {
-    parse: (text) => normalizeValue(qs.parse(text, queryParseOptions())),
+    parse: (text) => normalizeValue(qs.parse(text, queryParseOptions(format))),
     stringify: (value): string => {
       if (!isDataObject(value) && !isDataArray(value)) {
         throw new Error('convert.errors.queryRequiresArrayOrObject');
@@ -342,13 +357,24 @@ function queryCodec(format: 'RFC1738' | 'RFC3986'): WebCodec {
   };
 }
 
-function queryParseOptions(): qs.IParseOptions {
+function queryParseOptions(format: 'RFC1738' | 'RFC3986' = 'RFC3986'): qs.IParseOptions {
   return {
     allowDots: false,
     allowPrototypes: false,
     depth: 20,
+    ignoreQueryPrefix: true,
     parameterLimit: 1000,
     strictNullHandling: true,
+    decoder(str, defaultDecoder, charset): string {
+      if (format === 'RFC3986') {
+        try {
+          return decodeURIComponent(str);
+        } catch {
+          return str;
+        }
+      }
+      return defaultDecoder(str, defaultDecoder, charset);
+    },
   };
 }
 
@@ -362,11 +388,20 @@ function parseCookie(text: string): DataValue {
     const separator = trimmed.indexOf('=');
     const rawKey = separator === -1 ? trimmed : trimmed.slice(0, separator);
     const rawValue = separator === -1 ? '' : trimmed.slice(separator + 1);
-    const key = decodeURIComponent(rawKey.trim());
+    const key = safeDecodeCookieComponent(rawKey.trim());
     assertSafeKey(key);
-    output[key] = decodeURIComponent(rawValue);
+    output[key] = safeDecodeCookieComponent(rawValue);
   }
   return output;
+}
+
+function safeDecodeCookieComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // 真实 Cookie 值常含未编码的字面 `%`（如 `discount=100%`），按原样保留避免抛 URIError。
+    return value;
+  }
 }
 
 function stringifyCookie(value: DataValue): string {
@@ -449,8 +484,8 @@ function parseUri(text: string): DataValue {
   output['scheme'] = url.protocol.slice(0, -1);
   output['host'] = url.hostname;
   if (url.port !== '') output['port'] = Number(url.port);
-  if (url.username !== '') output['user'] = decodeURIComponent(url.username);
-  if (url.password !== '') output['pass'] = decodeURIComponent(url.password);
+  if (url.username !== '') output['user'] = safeDecodeCookieComponent(url.username);
+  if (url.password !== '') output['pass'] = safeDecodeCookieComponent(url.password);
   output['path'] = url.pathname;
   if (url.search !== '') {
     output['query'] = url.search.slice(1);
@@ -470,9 +505,22 @@ function parseJwt(text: string): DataValue {
   ) {
     throw new Error('convert.errors.jwtSegments');
   }
+  const headers: unknown = JSON.parse(decodeBase64Url(parts[0]));
+  const claims: unknown = JSON.parse(decodeBase64Url(parts[1]));
+  // RFC 7519 要求 JWT 的 header 与 payload 均为 JSON 对象，拒绝原始标量或数组误判。
+  if (
+    typeof headers !== 'object' ||
+    headers === null ||
+    Array.isArray(headers) ||
+    typeof claims !== 'object' ||
+    claims === null ||
+    Array.isArray(claims)
+  ) {
+    throw new Error('convert.errors.jwtSegments');
+  }
   return normalizeValue({
-    headers: JSON.parse(decodeBase64Url(parts[0])) as unknown,
-    claims: JSON.parse(decodeBase64Url(parts[1])) as unknown,
+    headers,
+    claims,
     signature: parts[2],
   });
 }
@@ -509,12 +557,16 @@ function decodeBase64Binary(text: string): string {
 
 function decodeBase64Gzip(text: string): string {
   const cleaned = text.replaceAll(/\s/g, '');
-  if (cleaned === '' || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+  if (cleaned === '' || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
     throw new Error('convert.errors.invalidBase64Gzip');
   }
-  const binary = atob(cleaned);
-  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  return new TextDecoder('utf-8', { fatal: true }).decode(ungzip(bytes));
+  try {
+    const binary = atob(cleaned);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    return new TextDecoder('utf-8', { fatal: true }).decode(ungzip(bytes));
+  } catch (error: unknown) {
+    throw new Error('convert.errors.invalidBase64Gzip', { cause: error });
+  }
 }
 
 function decodeUrl(text: string): string {

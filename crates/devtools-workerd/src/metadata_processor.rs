@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -12,9 +12,13 @@ use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use wait_timeout::ChildExt;
 
+use crate::platform;
 use crate::UserEvent;
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(500);
+const MAX_QUEUE_DEPTH: usize = 8;
 /// 子进程输出上限，与其余处理器统一为 8 MiB。
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -94,26 +98,34 @@ struct MetadataJob {
 
 enum MetadataSource {
     Path(PathBuf),
-    Image { bytes: Vec<u8>, mime_type: String },
+    Image {
+        image_base64: String,
+        mime_type: String,
+    },
 }
 
 /// 在专用串行线程读取文件元数据，避免大媒体文件阻塞桌面事件循环。
 pub struct MetadataProcessor {
     capabilities: MetadataCapabilities,
-    sender: Sender<MetadataJob>,
+    sender: SyncSender<MetadataJob>,
 }
 
 impl MetadataProcessor {
     pub fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
         let capabilities = detect_capabilities();
         let worker_capabilities = capabilities.clone();
-        let (sender, receiver) = mpsc::channel::<MetadataJob>();
+        let (sender, receiver) = mpsc::sync_channel::<MetadataJob>(MAX_QUEUE_DEPTH);
         thread::Builder::new()
             .name("metadata-processor".to_owned())
             .spawn(move || {
                 while let Ok(job) = receiver.recv() {
                     let request_id = job.request_id.clone();
-                    let result = process_job(job, &worker_capabilities)
+                    // 隔离解析器（如 revelo 遇畸形文件）潜在 panic，防止线程死亡导致前端永久挂起。
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        process_job(job, &worker_capabilities)
+                    }))
+                    .unwrap_or_else(|_| Err("metadata parser panicked unexpectedly".to_owned()));
+                    let result = outcome
                         .map(|document| {
                             MetadataProcessingResult::success(request_id.clone(), document)
                         })
@@ -141,25 +153,17 @@ impl MetadataProcessor {
         if request_id.trim().is_empty() {
             return Err("metadata request id is empty".to_owned());
         }
-        if !path.is_file() {
-            return Err("selected metadata path is not a regular file".to_owned());
-        }
-        let file_size = path
-            .metadata()
-            .map_err(|error| format!("failed to read selected file metadata: {error}"))?
-            .len();
-        if file_size > MAX_PATH_FILE_BYTES {
-            return Err(format!(
-                "selected file is too large ({file_size} bytes; limit {MAX_PATH_FILE_BYTES})"
-            ));
-        }
+        // 文件属性检查（is_file / metadata）下移到后台线程，避免慢速网络挂载阻塞主 UI 事件循环。
         self.sender
-            .send(MetadataJob {
+            .try_send(MetadataJob {
                 request_id,
                 source: MetadataSource::Path(path),
                 backend,
             })
-            .map_err(|_| "metadata processor is unavailable".to_owned())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "metadata processor queue is busy".to_owned(),
+                TrySendError::Disconnected(_) => "metadata processor is unavailable".to_owned(),
+            })
     }
 
     pub fn submit_image(
@@ -177,37 +181,63 @@ impl MetadataProcessor {
                 "encoded image exceeds {MAX_IMAGE_BYTES} decoded bytes"
             ));
         }
-        let bytes = STANDARD
-            .decode(image_base64)
-            .map_err(|error| format!("invalid base64 image: {error}"))?;
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return Err(format!("image must contain 1 to {MAX_IMAGE_BYTES} bytes"));
-        }
         let _ = extension_for_mime(&mime_type)?;
+        // Base64 解码（最大 13.3 MiB）移入后台线程，避免阻塞主事件循环。
         self.sender
-            .send(MetadataJob {
+            .try_send(MetadataJob {
                 request_id,
-                source: MetadataSource::Image { bytes, mime_type },
+                source: MetadataSource::Image {
+                    image_base64,
+                    mime_type,
+                },
                 backend,
             })
-            .map_err(|_| "metadata processor is unavailable".to_owned())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "metadata processor queue is busy".to_owned(),
+                TrySendError::Disconnected(_) => "metadata processor is unavailable".to_owned(),
+            })
     }
 }
 
 fn detect_capabilities() -> MetadataCapabilities {
-    let external_version = Command::new("exiftool")
-        .arg("-ver")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|version| version.trim().to_owned())
-        .filter(|version| !version.is_empty());
+    let external_version = probe_exiftool_version();
     MetadataCapabilities {
         builtin_version: "revelo 0.5.5",
         external_available: external_version.is_some(),
         external_version,
     }
+}
+
+fn probe_exiftool_version() -> Option<String> {
+    let mut command = Command::new("exiftool");
+    command
+        .arg("-ver")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(256).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let status = match child.wait_timeout(PROBE_TIMEOUT).ok()? {
+        Some(status) => status,
+        None => {
+            platform::terminate_child_process(&mut child);
+            return None;
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let stdout = rx.recv_timeout(TIMEOUT_READER_GRACE).ok()?;
+    let version = String::from_utf8(stdout).ok()?;
+    let version = version.trim();
+    (!version.is_empty()).then(|| version.to_owned())
 }
 
 fn process_job(
@@ -216,27 +246,48 @@ fn process_job(
 ) -> Result<MetadataDocument, String> {
     let (file_name, fields) = match (&job.source, job.backend) {
         (MetadataSource::Path(path), MetadataBackend::Builtin) => {
+            validate_regular_file(path)?;
             (display_name(path), read_builtin(path)?)
         }
-        (MetadataSource::Image { bytes, mime_type }, MetadataBackend::Builtin) => (
-            format!("clipboard.{}", extension_for_mime(mime_type)?),
-            read_builtin_bytes(bytes)?,
-        ),
+        (
+            MetadataSource::Image {
+                image_base64,
+                mime_type,
+            },
+            MetadataBackend::Builtin,
+        ) => {
+            let bytes = decode_clipboard_image(image_base64)?;
+            (
+                format!("clipboard.{}", extension_for_mime(mime_type)?),
+                read_builtin_bytes(&bytes)?,
+            )
+        }
         (_, MetadataBackend::External) => {
             if !capabilities.external_available {
                 return Err("ExifTool is not available; choose the built-in backend".to_owned());
             }
             match &job.source {
-                MetadataSource::Path(path) => (display_name(path), read_external(path)?),
-                MetadataSource::Image { bytes, mime_type } => {
+                MetadataSource::Path(path) => {
+                    validate_regular_file(path)?;
+                    (display_name(path), read_external(path, false)?)
+                }
+                MetadataSource::Image {
+                    image_base64,
+                    mime_type,
+                } => {
+                    let bytes = decode_clipboard_image(image_base64)?;
                     let suffix = format!(".{}", extension_for_mime(mime_type)?);
                     let mut file = tempfile::Builder::new()
                         .suffix(&suffix)
                         .tempfile()
                         .map_err(|error| format!("failed to create temporary image: {error}"))?;
-                    std::io::Write::write_all(&mut file, bytes)
+                    std::io::Write::write_all(&mut file, &bytes)
                         .map_err(|error| format!("failed to write temporary image: {error}"))?;
-                    (format!("clipboard{}", suffix), read_external(file.path())?)
+                    let temp_path = file.into_temp_path();
+                    (
+                        format!("clipboard{}", suffix),
+                        read_external(temp_path.as_ref(), true)?,
+                    )
                 }
             }
         }
@@ -249,6 +300,32 @@ fn process_job(
         backend: job.backend,
         fields,
     })
+}
+
+fn validate_regular_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("selected metadata path is not a regular file".to_owned());
+    }
+    let file_size = path
+        .metadata()
+        .map_err(|error| format!("failed to read selected file metadata: {error}"))?
+        .len();
+    if file_size > MAX_PATH_FILE_BYTES {
+        return Err(format!(
+            "selected file is too large ({file_size} bytes; limit {MAX_PATH_FILE_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
+fn decode_clipboard_image(image_base64: &str) -> Result<Vec<u8>, String> {
+    let bytes = STANDARD
+        .decode(image_base64)
+        .map_err(|error| format!("invalid base64 image: {error}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!("image must contain 1 to {MAX_IMAGE_BYTES} bytes"));
+    }
+    Ok(bytes)
 }
 
 fn display_name(path: &Path) -> String {
@@ -309,13 +386,17 @@ fn append_fields<'a>(
     }));
 }
 
-fn read_external(path: &Path) -> Result<Vec<MetadataField>, String> {
-    let mut child = Command::new("exiftool")
-        .args(["-json", "-G1", "-s", "-api", "StructFormat=JSONQ"])
+fn read_external(path: &Path, hide_source_file: bool) -> Result<Vec<MetadataField>, String> {
+    let mut command = Command::new("exiftool");
+    command
+        .args(platform::exiftool_extra_args())
+        .args(["-json", "-G1", "-s", "-api", "StructFormat=JSONQ", "--"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    platform::configure_isolated_command(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start ExifTool: {error}"))?;
     let (status, stdout, stderr) = collect_output(&mut child)?;
@@ -325,7 +406,14 @@ fn read_external(path: &Path) -> Result<Vec<MetadataField>, String> {
             String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    normalize_external_json(&stdout)
+    let mut fields = normalize_external_json(&stdout)?;
+    if hide_source_file {
+        // 剪贴板图片走临时文件时隐藏系统临时路径，避免泄露 /tmp 临时文件名。
+        fields.retain(|field| {
+            !(field.name == "SourceFile" || field.name == "Directory" || field.name == "FileName")
+        });
+    }
+    Ok(fields)
 }
 
 fn collect_output(
@@ -339,33 +427,41 @@ fn collect_output(
         .stderr
         .take()
         .ok_or("failed to open ExifTool stderr")?;
-    let stdout_reader = thread::spawn(move || read_limited(stdout));
-    let stderr_reader = thread::spawn(move || read_limited(stderr));
+    let stdout_rx = spawn_limited_reader(stdout);
+    let stderr_rx = spawn_limited_reader(stderr);
     let status = match child
         .wait_timeout(PROCESS_TIMEOUT)
         .map_err(|error| format!("failed to wait for ExifTool: {error}"))?
     {
         Some(status) => status,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // kill 关闭管道后 reader 线程随之结束；若输出已读满上限，说明真实
-            // 原因是输出超限（子进程写管道阻塞，并非真的超时），优先报超限。
-            for reader in [stdout_reader, stderr_reader] {
-                if let Ok(Err(error)) = reader.join() {
+            platform::terminate_child_process(child);
+            // 仅做有界等待，防止 Windows exiftool.exe 派生 perl.exe 孙进程永久锁死工作线程。
+            for receiver in [stdout_rx, stderr_rx] {
+                if let Ok(Err(error)) = receiver.recv_timeout(TIMEOUT_READER_GRACE) {
                     return Err(error);
                 }
             }
             return Err("ExifTool timed out after 30 seconds".to_owned());
         }
     };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "ExifTool stdout reader panicked".to_owned())??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "ExifTool stderr reader panicked".to_owned())??;
+    let stdout = stdout_rx
+        .recv()
+        .map_err(|_| "ExifTool stdout reader stopped".to_owned())??;
+    let stderr = stderr_rx
+        .recv()
+        .map_err(|_| "ExifTool stderr reader stopped".to_owned())??;
     Ok((status, stdout, stderr))
+}
+
+fn spawn_limited_reader(
+    reader: impl Read + Send + 'static,
+) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(read_limited(reader));
+    });
+    receiver
 }
 
 fn read_limited(mut reader: impl Read) -> Result<Vec<u8>, String> {
@@ -492,7 +588,7 @@ mod tests {
 
         let builtin = read_builtin(&video).expect("内置后端应读取 MP4 路径");
         assert!(builtin.iter().any(|field| field.group == "Video"));
-        let external = read_external(&video).expect("外部 ExifTool 应读取 MP4 路径");
+        let external = read_external(&video, false).expect("外部 ExifTool 应读取 MP4 路径");
         assert!(external.iter().any(|field| field.group == "QuickTime"));
     }
 }

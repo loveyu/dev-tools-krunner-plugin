@@ -79,15 +79,28 @@ pub fn start_ipc(
 }
 
 pub fn request_existing_worker(method: &str) -> bool {
-    let request = || -> zbus::Result<()> {
+    let request = || -> zbus::Result<bool> {
         let connection = Connection::session()?;
+        // 先检查是否已有运行中的 Worker 实例，避免 D-Bus 自动激活已安装的旧二进制
+        // 而劫持本地构建或前端联调启动。
+        let dbus = Proxy::new(
+            &connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )?;
+        let has_owner: bool = dbus.call("NameHasOwner", &(WORKER_SERVICE_NAME,))?;
+        if !has_owner {
+            return Ok(false);
+        }
         let proxy = Proxy::new(
             &connection,
             WORKER_SERVICE_NAME,
             WORKER_OBJECT_PATH,
             WORKER_INTERFACE,
         )?;
-        proxy.call::<_, _, ()>(method, &())
+        proxy.call::<_, _, ()>(method, &())?;
+        Ok(true)
     };
-    request().is_ok()
+    request().unwrap_or(false)
 }

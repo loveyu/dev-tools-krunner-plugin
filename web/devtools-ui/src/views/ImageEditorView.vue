@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { NAlert, NButton, NInputNumber, NSelect, NTag, useMessage } from 'naive-ui';
 import ImageEditor from 'tui-image-editor';
 import 'tui-image-editor/dist/tui-image-editor.css';
 
 import { useI18n } from '../i18n/runtime';
+import { copyImageBlob } from '../ipc/clipboard';
 import { toastEditorLocale, TOAST_EDITOR_THEME } from '../tools/image-editor/config';
 import {
   dataUrlToBlob,
@@ -14,6 +15,7 @@ import {
 import type { EditorExportFormat } from '../tools/image-editor/export';
 import { validateCompressionFileMetadata } from '../tools/image-compression/model';
 import { COMPRESSION_IMAGE_TYPES } from '../tools/image-compression/types';
+import { encodeCanvas, errorMessage } from '../tools/media/canvas';
 import { firstImageFile } from '../tools/media/image';
 import { downloadBlob } from '../tools/media/download';
 
@@ -35,18 +37,15 @@ const error = ref<string | null>(null);
 const exportFormat = ref<EditorExportFormat>('png');
 const exportQuality = ref<number | null>(92);
 let editor: ImageEditor | null = null;
+let resizeObserver: ResizeObserver | null = null;
+let loadSequence = 0;
 
 const exportFormatOptions: { readonly label: string; readonly value: EditorExportFormat }[] = [
   { label: 'PNG', value: 'png' },
   { label: 'JPEG', value: 'jpeg' },
 ];
 
-onMounted(() => {
-  const mount = editorMount.value;
-  if (mount === null) {
-    error.value = t('ui.theImageEditorContainerIsNotReady');
-    return;
-  }
+function createEditorInstance(mount: HTMLDivElement): ImageEditor {
   const includeUiOptions: IncludeUiOptions = {
     theme: TOAST_EDITOR_THEME,
     locale: toastEditorLocale(locale.value),
@@ -56,19 +55,71 @@ onMounted(() => {
     menuBarPosition: 'bottom',
     usageStatistics: false,
   };
-  editor = new ImageEditor(mount, {
+  return new ImageEditor(mount, {
     includeUI: includeUiOptions,
     cssMaxWidth: 1400,
     cssMaxHeight: 900,
     usageStatistics: false,
   });
+}
+
+onMounted(() => {
+  const mount = editorMount.value;
+  if (mount === null) {
+    error.value = t('ui.theImageEditorContainerIsNotReady');
+    return;
+  }
+  editor = createEditorInstance(mount);
   window.addEventListener('paste', handlePaste);
   window.addEventListener('resize', handleResize);
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      handleResize();
+    });
+    resizeObserver.observe(mount);
+  }
+});
+
+let exporting = false;
+let disposed = false;
+
+// 语言通过设置事件实时切换时，重建编辑器以同步菜单文案，并保留当前编辑画面。
+watch(locale, () => {
+  const mount = editorMount.value;
+  if (mount === null || editor === null) return;
+  const snapshotDataUrl = imageLoaded.value ? editor.toDataURL({ format: 'png' }) : null;
+  // 若有并发加载在途，先复位 busy 避免旧 loadFile 退出条件不匹配导致按钮永久转圈。
+  busy.value = false;
+  editor.destroy();
+  editor = createEditorInstance(mount);
+  if (snapshotDataUrl !== null) {
+    const activeEditor = editor;
+    const sequence = (loadSequence += 1);
+    void activeEditor
+      .loadImageFromURL(snapshotDataUrl, sourceName.value || 'image.png')
+      .then(async (dimensions) => {
+        if (editor !== activeEditor || sequence !== loadSequence) return;
+        await activeEditor.ui.resizeEditor({ imageSize: dimensions });
+        if (editor !== activeEditor || sequence !== loadSequence) return;
+        // 清除恢复快照产生的 LOAD_IMAGE 撤销记录，防止按一次“撤销”把整图撤白。
+        activeEditor.clearUndoStack();
+        activeEditor.clearRedoStack();
+      })
+      .catch((caught: unknown) => {
+        if (editor !== activeEditor || sequence !== loadSequence) return;
+        imageLoaded.value = false;
+        error.value = t(errorMessage(caught));
+      });
+  }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  loadSequence += 1;
   window.removeEventListener('paste', handlePaste);
   window.removeEventListener('resize', handleResize);
+  resizeObserver?.disconnect();
+  resizeObserver = null;
   editor?.destroy();
   editor = null;
 });
@@ -111,67 +162,92 @@ async function loadFile(file: File): Promise<void> {
     return;
   }
 
+  const sequence = (loadSequence += 1);
   busy.value = true;
   error.value = null;
+  // 绕过 tui-image-editor@3.15.3 loadImageFromFile 上游 Bug（其误传 File 给 revokeObjectURL 导致泄漏）。
+  const objectUrl = URL.createObjectURL(file);
   try {
-    const dimensions = await currentEditor.loadImageFromFile(file, file.name);
+    const dimensions = await currentEditor.loadImageFromURL(objectUrl, file.name);
+    if (editor !== currentEditor || sequence !== loadSequence) return;
     await currentEditor.ui.resizeEditor({ imageSize: dimensions });
+    if (editor !== currentEditor || sequence !== loadSequence) return;
     currentEditor.clearUndoStack();
     currentEditor.clearRedoStack();
     sourceName.value = file.name;
     imageLoaded.value = true;
   } catch (caught: unknown) {
-    error.value = t(errorMessage(caught));
+    if (editor === currentEditor && sequence === loadSequence) {
+      error.value = t(errorMessage(caught));
+    }
   } finally {
-    busy.value = false;
+    URL.revokeObjectURL(objectUrl);
+    if (editor === currentEditor && sequence === loadSequence) {
+      busy.value = false;
+    }
   }
 }
 
-function copyEditedImage(): void {
-  if (!imageLoaded.value || editor === null) return;
-  const clipboard = Reflect.get(navigator, 'clipboard') as Clipboard | undefined;
-  const ClipboardItemConstructor = Reflect.get(globalThis, 'ClipboardItem') as
-    typeof ClipboardItem | undefined;
-  if (clipboard === undefined || ClipboardItemConstructor === undefined) {
-    error.value = t('ui.thisWebviewDoesNotSupportImageClipboardAccess');
-    return;
-  }
-
+async function copyEditedImage(): Promise<void> {
+  if (exporting || !imageLoaded.value || editor === null) return;
+  exporting = true;
   try {
     const blob = dataUrlToBlob(editor.toDataURL({ format: 'png' }));
-    const writeResult = clipboard.write([new ClipboardItemConstructor({ 'image/png': blob })]);
-    void writeResult.then(
-      (): void => {
-        message.success(t('ui.pngImageCopied'));
-      },
-      (caught: unknown): void => {
-        error.value = t('ui.failedToCopyImageError', { error: errorMessage(caught) });
-      },
-    );
+    await copyImageBlob(blob);
+    if (!disposed) message.success(t('ui.pngImageCopied'));
   } catch (caught: unknown) {
-    error.value = t(errorMessage(caught));
+    if (disposed) return;
+    const raw = errorMessage(caught);
+    error.value =
+      raw === 'ui.thisWebviewDoesNotSupportImageClipboardAccess'
+        ? t(raw)
+        : t('ui.failedToCopyImageError', { error: t(raw) });
+  } finally {
+    exporting = false;
   }
 }
 
-function exportEditedImage(): void {
-  if (!imageLoaded.value || editor === null) return;
+/** 导出 JPEG 时为透明像素垫白，避免透明 PNG 编辑后导出变黑底。 */
+async function renderJpegWithWhiteBackground(pngDataUrl: string, quality: number): Promise<Blob> {
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const element = new Image();
+    element.onload = (): void => {
+      resolve(element);
+    };
+    element.onerror = (): void => {
+      reject(new Error('errors.imageDecodeFailed'));
+    };
+    element.src = pngDataUrl;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, image.naturalWidth);
+  canvas.height = Math.max(1, image.naturalHeight);
+  const context = canvas.getContext('2d');
+  if (context === null) throw new Error('errors.canvasUnavailable');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0);
+  return encodeCanvas(canvas, 'image/jpeg', quality);
+}
+
+async function exportEditedImage(): Promise<void> {
+  if (exporting || !imageLoaded.value || editor === null) return;
+  exporting = true;
   try {
     const format = exportFormat.value;
-    const blob = dataUrlToBlob(
-      editor.toDataURL({
-        format,
-        quality: normalizeExportQuality(exportQuality.value ?? 92),
-      }),
-    );
+    const quality = normalizeExportQuality(exportQuality.value ?? 92);
+    const blob =
+      format === 'jpeg'
+        ? await renderJpegWithWhiteBackground(editor.toDataURL({ format: 'png' }), quality)
+        : dataUrlToBlob(editor.toDataURL({ format: 'png' }));
+    if (disposed) return;
     downloadBlob(blob, editedImageFilename(sourceName.value, format));
     message.success(t('ui.exportedFormat', { format: format === 'jpeg' ? 'JPEG' : 'PNG' }));
   } catch (caught: unknown) {
-    error.value = t(errorMessage(caught));
+    if (!disposed) error.value = t(errorMessage(caught));
+  } finally {
+    exporting = false;
   }
-}
-
-function errorMessage(caught: unknown): string {
-  return caught instanceof Error ? caught.message : String(caught);
 }
 </script>
 
@@ -245,12 +321,20 @@ function errorMessage(caught: unknown): string {
 
 <style scoped lang="scss">
 .image-editor-view {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--page-gap);
   height: var(--app-viewport-height);
   min-height: 0;
   overflow: auto;
   padding: var(--page-padding);
+
+  > header,
+  > :deep(.n-alert),
+  > .image-editor-view__toolbar,
+  > footer {
+    flex: 0 0 auto;
+  }
 
   &__header,
   &__toolbar {
@@ -302,6 +386,7 @@ function errorMessage(caught: unknown): string {
   &__editor-shell {
     border: 1px solid var(--border-color);
     border-radius: 0.65rem;
+    flex: 1 1 auto;
     min-height: clamp(24rem, 62vh, 42rem);
     overflow: hidden;
     position: relative;
@@ -329,6 +414,30 @@ function errorMessage(caught: unknown): string {
     :deep(.tui-image-editor-main-container),
     :deep(.tui-image-editor-wrap) {
       background-color: var(--editor-background);
+    }
+
+    // 让底部主工具栏与顶部辅助工具栏跟随亮/暗主题表面色，消除亮色模式纯黑底栏的割裂。
+    :deep(.tui-image-editor-controls) {
+      background-color: var(--editor-surface);
+      border-top: 1px solid var(--editor-border);
+      overflow-x: auto;
+    }
+
+    :deep(.tui-image-editor-menu) {
+      background-color: var(--editor-surface);
+      max-width: 100%;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    :deep(.tui-image-editor-help-menu.top) {
+      background-color: var(--editor-surface);
+      border: 1px solid var(--editor-border);
+      display: flex;
+      max-width: calc(100% - 1rem);
+      overflow-x: auto;
+      white-space: nowrap;
+      width: auto;
     }
   }
 
@@ -388,6 +497,12 @@ function errorMessage(caught: unknown): string {
 
     &__filename {
       grid-column: 1 / -1;
+    }
+
+    &__mount {
+      :deep(.tui-image-editor-help-menu.top .tui-image-editor-item) {
+        padding: 4px;
+      }
     }
   }
 }

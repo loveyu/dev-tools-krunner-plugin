@@ -4,7 +4,7 @@ import { NAlert, NButton, NCard, NInput, NSelect, NSpace, NTag, useMessage } fro
 
 import CodeEditor from '../components/CodeEditor.vue';
 import { useI18n } from '../i18n/runtime';
-import { postRequest } from '../ipc/bridge';
+import { copyText } from '../ipc/clipboard';
 import {
   CIPHER_ALGORITHMS,
   decryptText,
@@ -34,6 +34,7 @@ const algorithmOptions = computed(() =>
 
 function runEncrypt(): void {
   encryptError.value = null;
+  encryptOutput.value = '';
   try {
     encryptOutput.value = encryptText(
       encryptAlgorithm.value,
@@ -41,12 +42,14 @@ function runEncrypt(): void {
       encryptPassphrase.value,
     );
   } catch (error) {
+    encryptOutput.value = '';
     encryptError.value = t(error instanceof Error ? error.message : String(error));
   }
 }
 
 function runDecrypt(): void {
   decryptError.value = null;
+  decryptOutput.value = '';
   try {
     decryptOutput.value = decryptText(
       decryptAlgorithm.value,
@@ -54,19 +57,25 @@ function runDecrypt(): void {
       decryptPassphrase.value,
     );
   } catch (error) {
+    decryptOutput.value = '';
     decryptError.value = t(error instanceof Error ? error.message : String(error));
   }
 }
 
-function copy(value: string): void {
-  if (value !== '' && postRequest({ type: 'clipboardWrite', text: value })) {
+async function copy(value: string): Promise<void> {
+  if (value === '') return;
+  if (await copyText(value)) {
     message.success(t('crypto.messages.copied'));
+  } else {
+    message.error(t('ui.clipboardIpcIsUnavailable'));
   }
 }
 
 function moveToDecrypt(): void {
   decryptInput.value = encryptOutput.value;
   decryptAlgorithm.value = encryptAlgorithm.value;
+  decryptOutput.value = '';
+  decryptError.value = null;
 }
 </script>
 
@@ -170,13 +179,18 @@ function moveToDecrypt(): void {
 
 <style scoped lang="scss">
 .crypto-view {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--page-gap);
   height: var(--app-viewport-height);
   min-height: 0;
   overflow: auto;
   padding: var(--page-padding);
   padding-inline: max(var(--page-padding), calc((100% - 74rem) / 2));
+
+  > * {
+    flex: 0 0 auto;
+  }
 
   header {
     align-items: center;

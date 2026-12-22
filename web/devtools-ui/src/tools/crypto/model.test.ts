@@ -14,6 +14,9 @@ describe('crypto workbench', () => {
     const encrypted = encryptText(algorithm, 'DevTools 你好', 'secret');
     expect(encrypted).not.toContain('DevTools');
     expect(decryptText(algorithm, encrypted, 'secret')).toBe('DevTools 你好');
+    // 模拟 OpenSSL `-base64` 折行密文。
+    const wrapped = `${encrypted.slice(0, 16)}\n${encrypted.slice(16)}\n`;
+    expect(decryptText(algorithm, wrapped, 'secret')).toBe('DevTools 你好');
   });
 
   it('rejects empty values and marks legacy ciphers', () => {
@@ -29,12 +32,16 @@ describe('crypto workbench', () => {
     expect(IT_TOOLS_PROJECT_URL).toBe('https://github.com/CorentinTh/it-tools');
   });
 
-  it('preserves cipher failures as error causes', () => {
+  it('maps wrong passphrases and cipher failures to i18n error keys', () => {
     const ciphertext = encryptText('AES', 'value', 'secret');
+    expect(() => decryptText('AES', ciphertext, 'wrong-passphrase')).toThrow(
+      'crypto.errors.decryptFailed',
+    );
+
     vi.spyOn(CryptoJS.AES, 'decrypt').mockImplementationOnce(() => {
       throw new Error('broken cipher');
     });
-    expect(() => decryptText('AES', ciphertext, 'secret')).toThrow('broken cipher');
+    expect(() => decryptText('AES', ciphertext, 'secret')).toThrow('crypto.errors.decryptFailed');
 
     vi.spyOn(CryptoJS.AES, 'decrypt').mockImplementationOnce(() => {
       // eslint-disable-next-line @typescript-eslint/only-throw-error -- 覆盖第三方库抛出非 Error 值的防御分支。

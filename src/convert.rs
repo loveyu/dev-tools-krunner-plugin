@@ -124,13 +124,13 @@ pub fn value_for_convert_id(suffix: &str) -> Option<String> {
 ///
 /// 极长数字串 `i64` 解析溢出时直接判失败，不会 panic。
 fn parse_timestamp(s: &str) -> Option<i64> {
-    if s.len() < 9 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.len() < 9 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let v: i64 = s.parse().ok()?;
     let secs = if s.len() >= 13 { v / 1000 } else { v };
-    // 2300-01-01T00:00:00Z ≈ 10_459_718_400 秒。
-    if !(0..=10_459_718_400).contains(&secs) {
+    // 2300-01-01T00:00:00Z = 10_413_792_000 秒。
+    if !(0..=10_413_792_000).contains(&secs) {
         return None;
     }
     Some(secs)
@@ -167,22 +167,29 @@ fn parse_datetime(s: &str) -> Option<i64> {
     ];
     for fmt in datetime_formats {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            // 秋季 DST 重叠时段存在两个本地偏移，earliest() 取较早偏移避免返回 None。
             return Local
                 .from_local_datetime(&ndt)
-                .single()
+                .earliest()
                 .map(|dt| dt.timestamp());
         }
     }
 
-    // 仅日期格式（本地时区 00:00:00）。
+    // 仅日期格式（本地时区 00:00:00）；限定 4 位年份窗口，避免把 `100-10-5` 等短算术式误判为日期。
     let date_formats = ["%Y-%m-%d", "%Y/%m/%d"];
-    for fmt in date_formats {
-        if let Ok(nd) = NaiveDate::parse_from_str(s, fmt) {
-            let ndt = nd.and_hms_opt(0, 0, 0)?;
-            return Local
-                .from_local_datetime(&ndt)
-                .single()
-                .map(|dt| dt.timestamp());
+    if s.len() >= 8 && s.as_bytes().iter().take(4).all(|b| b.is_ascii_digit()) {
+        for fmt in date_formats {
+            if let Ok(nd) = NaiveDate::parse_from_str(s, fmt) {
+                let year = chrono::Datelike::year(&nd);
+                if !(1900..=2300).contains(&year) {
+                    continue;
+                }
+                let ndt = nd.and_hms_opt(0, 0, 0)?;
+                return Local
+                    .from_local_datetime(&ndt)
+                    .earliest()
+                    .map(|dt| dt.timestamp());
+            }
         }
     }
 

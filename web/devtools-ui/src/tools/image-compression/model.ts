@@ -51,10 +51,20 @@ export function encoderQuality(qualityPercent: number): number {
   return Math.min(100, Math.max(1, qualityPercent)) / 100;
 }
 
-export function defaultOutputType(inputType: string): OutputImageType {
-  if (inputType === 'image/jpeg') return 'image/jpeg';
-  if (inputType === 'image/webp') return 'image/webp';
-  return 'image/webp';
+export function defaultOutputType(
+  inputType: string,
+  supportedTypes: readonly OutputImageType[] = ['image/webp', 'image/jpeg', 'image/png'],
+): OutputImageType {
+  if (inputType === 'image/jpeg' && supportedTypes.includes('image/jpeg')) {
+    return 'image/jpeg';
+  }
+  if (supportedTypes.includes('image/webp')) {
+    return 'image/webp';
+  }
+  if (inputType === 'image/jpeg') {
+    return supportedTypes[0] ?? 'image/png';
+  }
+  return supportedTypes.includes('image/png') ? 'image/png' : (supportedTypes[0] ?? 'image/jpeg');
 }
 
 export function outputFilename(inputName: string, mimeType: OutputImageType): string {
@@ -96,8 +106,14 @@ function assertPositiveDimensions(width: number, height: number): void {
 }
 
 function scaledDimensions(width: number, height: number, scale: number): ImageDimensions {
+  // 优先四舍五入保持精确宽高比；仅当总像素越过 MAX_OUTPUT_PIXELS 上限时回退向下取整。
+  const roundedWidth = Math.max(1, Math.round(width * scale));
+  const roundedHeight = Math.max(1, Math.round(height * scale));
+  if (roundedWidth * roundedHeight <= MAX_OUTPUT_PIXELS) {
+    return { width: roundedWidth, height: roundedHeight };
+  }
   return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
   };
 }

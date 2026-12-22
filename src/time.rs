@@ -54,7 +54,7 @@ pub fn value_of(suffix: &str, now: &DateTime<Local>, utc: &DateTime<Utc>) -> Str
 /// 按给定的 item 后缀构造结果列表，输出顺序与 `ITEMS` 一致。
 pub fn build_matches(suffixes: &[&str]) -> Vec<KMatch> {
     let now = Local::now();
-    let utc = Utc::now();
+    let utc = now.with_timezone(&Utc);
     ITEMS
         .iter()
         .filter(|(s, _, _)| suffixes.contains(s))

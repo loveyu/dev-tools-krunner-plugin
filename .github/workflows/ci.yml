@@ -25,9 +25,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            ffmpeg \
             imagemagick \
             libgtk-3-dev \
+            libimage-exiftool-perl \
             libwebkit2gtk-4.1-dev \
+            php-cli \
             qrencode \
             tesseract-ocr \
             tesseract-ocr-eng \
@@ -60,10 +63,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lint Rust workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test Rust workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release workspace
         run: cargo build --release --workspace --locked
@@ -100,3 +103,6 @@ jobs:
 
       - name: Lint Windows Worker
         run: cargo clippy -p devtools-workerd --all-targets --locked -- -D warnings
+
+      - name: Test Windows Worker
+        run: cargo test -p devtools-workerd --locked

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onMounted, ref } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   NButton,
   NColorPicker,
@@ -32,7 +32,7 @@ defineOptions({ name: 'WatermarkSettingsPanel' });
 // 设置对象由父视图 provide；子组件直接改其字段以驱动实时预览。
 const settings = inject(WATERMARK_SETTINGS_KEY, createDefaultWatermarkSettings(''));
 
-defineProps<{
+const props = defineProps<{
   watermarkFileName: string | null;
   canSave: boolean;
   saving: boolean;
@@ -42,6 +42,7 @@ defineProps<{
 const emit = defineEmits<{
   chooseSource: [];
   chooseWatermark: [];
+  reset: [];
   save: [];
   copy: [];
 }>();
@@ -63,22 +64,33 @@ const textDraft = ref('');
 const timeTemplate = ref(DEFAULT_TIME_TEMPLATE);
 const modalBody = ref<HTMLElement | null>(null);
 
+let disposed = false;
+
+onBeforeUnmount(() => {
+  disposed = true;
+});
+
 onMounted(async () => {
   // WebKitGTK 可能缺少 WebP 编码；探测后不可选的格式直接隐藏。
   const supported = await probeOutputSupport([...OUTPUT_IMAGE_TYPES]);
+  if (disposed || supported.length === 0) return;
   supportedTypes.value = supported;
-  if (supported.length > 0 && !supported.includes(settings.outputType)) {
+  if (!supported.includes(settings.outputType)) {
     const fallback = supported.find((type) => type === 'image/png') ?? supported[0];
     if (fallback !== undefined) {
+      const wasWebp = settings.outputType === 'image/webp';
       settings.outputType = fallback;
-      message.warning(t('watermark.messages.webpUnavailable'));
+      if (wasWebp) {
+        message.warning(t('watermark.messages.webpUnavailable'));
+      }
     }
   }
 });
 
 function switchMode(mode: WatermarkMode): void {
   settings.mode = mode;
-  if (mode === 'image') {
+  // 仅在尚未选择水印图片时才自动打开文件框，切回图片模式不重复打断用户。
+  if (mode === 'image' && props.watermarkFileName === null) {
     emit('chooseWatermark');
   }
 }
@@ -303,8 +315,11 @@ function confirmTextModal(): void {
           >
             {{ t('watermark.actions.saveImage') }}
           </NButton>
-          <NButton block :disabled="!copyEnabled" @click="emit('copy')">
+          <NButton block :disabled="!copyEnabled" :loading="saving" @click="emit('copy')">
             {{ t('ui.copyPng') }}
+          </NButton>
+          <NButton block secondary @click="emit('reset')">
+            {{ t('watermark.actions.reset') }}
           </NButton>
         </div>
       </NTabPane>

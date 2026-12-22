@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { NEmpty, NInput, NList, NListItem, NTag } from 'naive-ui';
 
 import { useI18n } from '../i18n/runtime';
@@ -16,7 +16,8 @@ const { t } = useI18n();
 const query = ref('');
 const selected = ref(0);
 const input = ref<InstanceType<typeof NInput> | null>(null);
-const matches = computed(() => matchLauncherQuery(query.value));
+const resultsContainer = ref<HTMLElement | null>(null);
+const matches = computed(() => matchLauncherQuery(query.value, (key) => t(key)));
 
 watch(
   () => props.activation,
@@ -29,8 +30,21 @@ watch(
 watch(query, () => {
   selected.value = 0;
 });
+watch(selected, (index) => {
+  void nextTick(() => {
+    const items = resultsContainer.value?.querySelectorAll('[role="option"]');
+    const active = items?.[index];
+    if (active instanceof HTMLElement) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  });
+});
 
 function handleKeydown(event: KeyboardEvent): void {
+  // 忽略输入法组合阶段（如拼音选词）的 Enter / Esc / 方向键。
+  if (event.isComposing || event.key === 'Process') {
+    return;
+  }
   if (event.key === 'Escape') {
     event.preventDefault();
     emit('close');
@@ -38,7 +52,8 @@ function handleKeydown(event: KeyboardEvent): void {
   }
   if (event.key === 'ArrowDown') {
     event.preventDefault();
-    selected.value = Math.min(selected.value + 1, matches.value.length - 1);
+    const maxIndex = Math.max(0, matches.value.length - 1);
+    selected.value = Math.min(selected.value + 1, maxIndex);
     return;
   }
   if (event.key === 'ArrowUp') {
@@ -53,11 +68,18 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
-onMounted(() => input.value?.focus());
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
+  input.value?.focus();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown);
+});
 </script>
 
 <template>
-  <main class="launcher-view" @keydown="handleKeydown">
+  <main class="launcher-view">
     <NInput
       ref="input"
       v-model:value="query"
@@ -67,23 +89,32 @@ onMounted(() => input.value?.focus());
       :placeholder="t('ui.enterACommandSearchToolsOrPasteJsonDirectly')"
     />
 
-    <NList v-if="matches.length > 0" class="launcher-view__results" hoverable clickable>
-      <NListItem
-        v-for="(match, index) in matches"
-        :key="match.id"
-        :class="{ 'launcher-view__result--selected': selected === index }"
-        @click="emit('activate', match.action)"
-        @mouseenter="selected = index"
-      >
-        <div class="launcher-view__result">
-          <div>
-            <strong>{{ t(match.title) }}</strong>
-            <p>{{ t(match.description) }}</p>
+    <div
+      v-if="matches.length > 0"
+      ref="resultsContainer"
+      class="launcher-view__results"
+      role="listbox"
+    >
+      <NList hoverable clickable>
+        <NListItem
+          v-for="(match, index) in matches"
+          :key="match.id"
+          role="option"
+          :aria-selected="selected === index"
+          :class="{ 'launcher-view__result--selected': selected === index }"
+          @click="emit('activate', match.action)"
+          @mouseenter="selected = index"
+        >
+          <div class="launcher-view__result">
+            <div>
+              <strong>{{ t(match.title) }}</strong>
+              <p>{{ t(match.description) }}</p>
+            </div>
+            <NTag :bordered="false" size="small">{{ match.keywords[0] }}</NTag>
           </div>
-          <NTag :bordered="false" size="small">{{ match.keywords[0] }}</NTag>
-        </div>
-      </NListItem>
-    </NList>
+        </NListItem>
+      </NList>
+    </div>
     <NEmpty v-else :description="t('ui.noMatchingTools')" />
 
     <footer>

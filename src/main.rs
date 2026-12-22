@@ -86,7 +86,7 @@ fn value_for_id(id: &str) -> Option<String> {
     }
     if let Some(suffix) = id.strip_prefix("date:") {
         let now = Local::now();
-        let utc = Utc::now();
+        let utc = now.with_timezone(&Utc);
         let value = time::value_of(suffix, &now, &utc);
         return (!value.is_empty()).then_some(value);
     }
@@ -107,30 +107,37 @@ fn value_for_id(id: &str) -> Option<String> {
 /// 孤儿进程由 init 收养，同样只需回收直接子进程。
 fn copy_to_clipboard(text: &str) {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        match Command::new("wl-copy").arg(text).spawn() {
-            Ok(child) => reap_in_background(child),
-            Err(e) => eprintln!("devtools-runner: wl-copy failed: {e}"),
-        }
+        // 通过 stdin 传递正文，避免 `-` 开头的值（如随机密码、负时间戳）被当作选项，
+        // 同时也避免敏感文本短暂暴露在 /proc/<pid>/cmdline 中；无论写 stdin 成败均回收子进程防僵尸。
+        spawn_clipboard_helper("wl-copy", &[], text);
         return;
     }
+    spawn_clipboard_helper("xclip", &["-selection", "clipboard", "-in"], text);
+}
+
+fn spawn_clipboard_helper(program: &str, args: &[&str], text: &str) {
     use std::io::Write as _;
     use std::process::Stdio;
-    let spawned = Command::new("xclip")
-        .args(["-selection", "clipboard", "-in"])
+
+    let mut child = match Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(text.as_bytes())?;
-            }
-            Ok(child)
-        });
-    match spawned {
-        Ok(child) => reap_in_background(child),
-        Err(e) => eprintln!("devtools-runner: xclip failed: {e}"),
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("devtools-runner: {program} failed: {error}");
+            return;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin.write_all(text.as_bytes()) {
+            eprintln!("devtools-runner: {program} stdin write failed: {error}");
+        }
     }
+    reap_in_background(child);
 }
 
 /// 后台等待子进程退出并回收，避免长驻进程随使用累积僵尸。
@@ -148,6 +155,7 @@ fn notify(summary: &str, body: &str) {
             "DevTools",
             "--icon",
             "edit-copy",
+            "--",
             summary,
             body,
         ])
@@ -183,9 +191,13 @@ impl DevTools {
             eprintln!("devtools-runner: Match -> 1 convert item");
             return vec![item];
         }
-        if let Some(item) = media::match_for_query(query) {
-            eprintln!("devtools-runner: Match -> 1 media item");
-            return vec![item];
+        let media_items = media::matches_for_query(query);
+        if !media_items.is_empty() {
+            eprintln!(
+                "devtools-runner: Match -> {} media item(s)",
+                media_items.len()
+            );
+            return media_items;
         }
         if let Some(convert_query) = convert::parse_convert_query(query) {
             let items = convert::build_convert_matches(&convert_query);
@@ -222,11 +234,8 @@ impl DevTools {
     /// 对某条 match 执行默认动作（复制 + 通知）。
     fn Run(&self, match_id: &str, _action_id: &str) -> zbus::fdo::Result<()> {
         if json::handles_match_id(match_id) {
-            let mut cache = self
-                .inline_json
-                .lock()
-                .map_err(|_| zbus::fdo::Error::Failed("JSON context lock poisoned".to_owned()))?;
-            return json::open_workbench(match_id, &mut cache)
+            // 仅在读写内联缓存时短暂加锁，剪贴板读取与 D-Bus OpenTool 全在锁外执行。
+            return json::open_workbench(match_id, &self.inline_json)
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()));
         }
         if match_id == data_convert::OPEN_MATCH_ID {

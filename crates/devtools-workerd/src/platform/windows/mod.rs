@@ -1,44 +1,37 @@
+mod quick_input;
+
+pub use quick_input::QuickInputWindow;
+
 use std::borrow::Cow;
 use std::io;
-use std::mem::{size_of, transmute};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::ptr::{null, null_mut};
+use std::process::{Command, Stdio};
+use std::ptr::null_mut;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use devtools_core::{LanguageMode, Settings};
+use devtools_core::LanguageMode;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 use tao::event_loop::{EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowExtWindows;
 use tao::window::Window;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT,
 };
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-use windows_sys::Win32::Graphics::Gdi::{
-    GetDC, GetMonitorInfoW, GetPixel, MonitorFromPoint, ReleaseDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
-};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, OpenEventW, SetEvent, WaitForMultipleObjects,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RETURN, VK_UP,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetParent,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, MoveWindow,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA,
-    GWLP_WNDPROC, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SIZE, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    AllowSetForegroundWindow, BringWindowToTop, GetCursorPos, IsIconic, SetForegroundWindow,
+    ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
 };
 use wry::{WebView, WebViewBuilder};
 
@@ -55,11 +48,19 @@ pub fn configure_webview<'a>(
         return builder.with_url(url);
     }
     builder
-        .with_custom_protocol("devtools".to_owned(), move |_id, _request| {
-            wry::http::Response::builder()
-                .header("Content-Type", "text/html; charset=utf-8")
-                .body(Cow::Borrowed(html.as_bytes()))
-                .expect("static WebView response should be valid")
+        .with_custom_protocol("devtools".to_owned(), move |_id, request| {
+            let path = request.uri().path();
+            if path == "/" || path == "/index.html" {
+                wry::http::Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body(Cow::Borrowed(html.as_bytes()))
+                    .expect("static WebView response should be valid")
+            } else {
+                wry::http::Response::builder()
+                    .status(404)
+                    .body(Cow::Borrowed(&b"Not Found"[..]))
+                    .expect("static 404 response should be valid")
+            }
         })
         .with_url("devtools://localhost/index.html")
 }
@@ -73,9 +74,51 @@ pub fn build_webview(
 
 pub fn configure_event_loop(_builder: &mut EventLoopBuilder<UserEvent>) {}
 
+/// Windows WebView2 自定义协议映射为无端口 `http://devtools.localhost/...`。
+pub fn allow_windows_custom_protocol_host() -> bool {
+    true
+}
+
+pub fn hide_window(window: &Window) {
+    window.set_visible(false);
+}
+
+/// 将主工作台窗口可靠还原、置于最前并聚焦 WebView（含最小化场景，绕过 tao set_focus 对最小化窗口的跳过逻辑）。
+pub fn present_window(window: &Window, webview: &WebView) {
+    if window.is_minimized() {
+        window.set_minimized(false);
+    }
+    window.set_visible(true);
+    let hwnd = window.hwnd() as HWND;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    if let Err(error) = webview.focus() {
+        eprintln!("devtools-workerd: failed to focus webview: {error}");
+    }
+}
+
 pub fn copy_text(text: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-    clipboard.set_text(text).map_err(|error| error.to_string())
+    // Windows 全局剪贴板偶发被剪贴板工具或 RDP 短暂占用；做有限短退避重试减少静默失败。
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = error.to_string();
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// 用系统默认应用打开外部链接：http(s) 交给默认浏览器，mailto 交给默认邮件客户端。
@@ -86,7 +129,10 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
         return Err(format!("refused to open external url: {url}"));
     }
     Command::new("explorer")
-        .arg(url)
+        .arg(parsed.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map(reap_in_background)
         .map_err(|error| format!("failed to open url with explorer: {error}"))
@@ -97,6 +143,24 @@ fn reap_in_background(mut child: std::process::Child) {
     thread::spawn(move || {
         let _ = child.wait();
     });
+}
+
+/// Windows 下隐藏外部 CLI 子进程的控制台闪烁窗口。
+pub fn configure_isolated_command(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// 终止外部子进程并回收退出状态。
+pub fn terminate_child_process(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Windows 下 ExifTool 默认按系统 ANSI 代码页解析参数，需显式开启 UTF-8 文件名支持。
+pub fn exiftool_extra_args() -> &'static [&'static str] {
+    &["-charset", "filename=UTF8"]
 }
 
 pub fn pick_metadata_path() -> Option<PathBuf> {
@@ -157,6 +221,11 @@ fn pick_windows_color(request_id: &str) -> ColorPickResult {
     }
 }
 
+/// 返回当前系统可用的输入法列表；Windows 暂不自动切换 IME，返回空列表。
+pub fn available_input_methods() -> Vec<devtools_core::InputMethodOption> {
+    Vec::new()
+}
+
 pub fn ensure_display_available() -> Result<(), &'static str> {
     Ok(())
 }
@@ -176,6 +245,20 @@ impl GlobalShortcutBackend {
             manager: GlobalHotKeyManager::new().map_err(|error| error.to_string())?,
             registered: Vec::new(),
         })
+    }
+
+    pub fn is_async(&self) -> bool {
+        false
+    }
+
+    pub fn replace_async(
+        &mut self,
+        next: Vec<HotKey>,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<(), String> {
+        let result = self.replace(&next);
+        on_done(result);
+        Ok(())
     }
 
     pub fn replace(&mut self, next: &[HotKey]) -> Result<(), String> {
@@ -230,270 +313,7 @@ pub fn autostart_path(config_root: &Path) -> PathBuf {
 
 pub fn autostart_entry(executable: &Path) -> String {
     let executable = executable.to_string_lossy().replace('%', "%%");
-    format!("@start \"\" \"{executable}\"\r\n")
-}
-
-const CLASS_NAME: &[u16] = &[
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'T' as u16,
-    b'o' as u16,
-    b'o' as u16,
-    b'l' as u16,
-    b's' as u16,
-    b'Q' as u16,
-    b'u' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'k' as u16,
-    0,
-];
-const EM_SETCUEBANNER: u32 = 0x1501;
-
-struct WindowState {
-    parent: HWND,
-    edit: HWND,
-    old_edit_proc: WNDPROC,
-    proxy: EventLoopProxy<UserEvent>,
-    history: Vec<String>,
-    history_cursor: usize,
-}
-
-/// Windows 原生快速输入窗口使用 Win32 Edit，不创建 WebView2。
-pub struct QuickInputWindow {
-    state: *mut WindowState,
-}
-
-impl QuickInputWindow {
-    pub fn new(
-        proxy: EventLoopProxy<UserEvent>,
-        initial_history: Vec<String>,
-    ) -> Result<Self, String> {
-        unsafe {
-            let instance = GetModuleHandleW(null());
-            let class = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(parent_window_proc),
-                hInstance: instance,
-                lpszClassName: CLASS_NAME.as_ptr(),
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-            let parent = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                CLASS_NAME.as_ptr(),
-                CLASS_NAME.as_ptr(),
-                WS_POPUP | WS_BORDER,
-                0,
-                0,
-                560,
-                56,
-                null_mut(),
-                null_mut(),
-                instance,
-                null(),
-            );
-            if parent.is_null() {
-                return Err(format!("CreateWindowExW failed: {}", GetLastError()));
-            }
-            let edit_class = wide("EDIT");
-            let edit = CreateWindowExW(
-                0,
-                edit_class.as_ptr(),
-                null(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | WS_BORDER,
-                8,
-                8,
-                544,
-                40,
-                parent,
-                null_mut(),
-                instance,
-                null(),
-            );
-            if edit.is_null() {
-                DestroyWindow(parent);
-                return Err(format!(
-                    "creating quick input edit failed: {}",
-                    GetLastError()
-                ));
-            }
-            let old_edit_proc = transmute::<isize, WNDPROC>(SetWindowLongPtrW(
-                edit,
-                GWLP_WNDPROC,
-                edit_window_proc as *const () as isize,
-            ));
-            let state = Box::into_raw(Box::new(WindowState {
-                parent,
-                edit,
-                old_edit_proc,
-                proxy,
-                history_cursor: initial_history.len(),
-                history: initial_history,
-            }));
-            SetWindowLongPtrW(parent, GWLP_USERDATA, state as isize);
-            SetWindowLongPtrW(edit, GWLP_USERDATA, state as isize);
-            Ok(Self { state })
-        }
-    }
-
-    pub fn show(&self, settings: &Settings) {
-        unsafe {
-            let state = &mut *self.state;
-            if IsWindowVisible(state.parent) != 0 {
-                SetForegroundWindow(state.parent);
-                SetFocus(state.edit);
-                return;
-            }
-            state.history_cursor = state.history.len();
-            SetWindowTextW(state.edit, wide("").as_ptr());
-            let cue = wide(placeholder(settings.language));
-            SendMessageW(state.edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
-            let (x, y, width, height) = bounded_geometry(settings);
-            SetWindowPos(
-                state.parent,
-                HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE,
-            );
-            MoveWindow(state.edit, 8, 8, width - 16, height - 16, 1);
-            ShowWindow(state.parent, SW_SHOW);
-            SetForegroundWindow(state.parent);
-            SetFocus(state.edit);
-        }
-    }
-}
-
-impl Drop for QuickInputWindow {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.state.is_null() {
-                let state = Box::from_raw(self.state);
-                DestroyWindow(state.parent);
-                self.state = null_mut();
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn parent_window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if message == WM_SIZE {
-        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-        if !state.is_null() {
-            let width = (lparam as u32 & 0xffff) as i32;
-            let height = ((lparam as u32 >> 16) & 0xffff) as i32;
-            MoveWindow((*state).edit, 8, 8, width - 16, height - 16, 1);
-        }
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
-}
-
-unsafe extern "system" fn edit_window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let mut state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-    if state.is_null() {
-        state = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *mut WindowState;
-    }
-    if state.is_null() {
-        return DefWindowProcW(hwnd, message, wparam, lparam);
-    }
-    let state = &mut *state;
-    if message == WM_KEYDOWN {
-        match wparam as u16 {
-            VK_RETURN => {
-                let text = window_text(hwnd);
-                ShowWindow(state.parent, SW_HIDE);
-                SetWindowTextW(hwnd, wide("").as_ptr());
-                if !text.is_empty() {
-                    state.history.push(text.clone());
-                    state.history_cursor = state.history.len();
-                    let result = state
-                        .proxy
-                        .send_event(UserEvent::QuickInputSubmitted { text });
-                    if result.is_err() {
-                        eprintln!("devtools-workerd: failed to queue native quick input");
-                    }
-                }
-                return 0;
-            }
-            VK_ESCAPE => {
-                ShowWindow(state.parent, SW_HIDE);
-                return 0;
-            }
-            VK_UP => {
-                if !state.history.is_empty() {
-                    state.history_cursor = state.history_cursor.saturating_sub(1);
-                    SetWindowTextW(hwnd, wide(&state.history[state.history_cursor]).as_ptr());
-                }
-                return 0;
-            }
-            VK_DOWN => {
-                if !state.history.is_empty() {
-                    state.history_cursor = (state.history_cursor + 1).min(state.history.len());
-                    let text = state
-                        .history
-                        .get(state.history_cursor)
-                        .map_or("", String::as_str);
-                    SetWindowTextW(hwnd, wide(text).as_ptr());
-                }
-                return 0;
-            }
-            _ => {}
-        }
-    }
-    if message == WM_NCDESTROY {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-    }
-    CallWindowProcW(state.old_edit_proc, hwnd, message, wparam, lparam)
-}
-
-fn bounded_geometry(settings: &Settings) -> (i32, i32, i32, i32) {
-    unsafe {
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(monitor, &mut info);
-        let work = info.rcWork;
-        let width = (settings.quick_input_width.clamp(240, 1600) as i32)
-            .min((work.right - work.left - 24).max(240));
-        let height = (settings.quick_input_height.clamp(40, 240) as i32)
-            .min((work.bottom - work.top - 24).max(40));
-        let x = cursor.x.min(work.right - width - 12).max(work.left + 12);
-        let y = (cursor.y + 16)
-            .min(work.bottom - height - 12)
-            .max(work.top + 12);
-        (x, y, width, height)
-    }
-}
-
-fn window_text(hwnd: HWND) -> String {
-    unsafe {
-        let length = GetWindowTextLengthW(hwnd);
-        let mut value = vec![0u16; length as usize + 1];
-        let copied = GetWindowTextW(hwnd, value.as_mut_ptr(), value.len() as i32);
-        String::from_utf16_lossy(&value[..copied as usize])
-    }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(Some(0)).collect()
+    format!("@chcp 65001 >nul\r\n@start \"\" \"{executable}\"\r\n")
 }
 
 pub struct TrayManager {
@@ -599,16 +419,6 @@ pub fn system_language() -> LanguageMode {
     LanguageMode::from_locale(&locale)
 }
 
-fn placeholder(language: LanguageMode) -> &'static str {
-    match resolve_language(language) {
-        LanguageMode::SimplifiedChinese => "输入内容，Enter 复制并关闭，↑↓ 历史",
-        LanguageMode::TraditionalChinese => "輸入內容，Enter 複製並關閉，↑↓ 歷史",
-        LanguageMode::System | LanguageMode::English => {
-            "Type text, Enter to copy and close, ↑↓ for history"
-        }
-    }
-}
-
 fn create_icon() -> Result<Icon, String> {
     Icon::from_rgba(
         crate::app_icon::rgba(),
@@ -644,12 +454,16 @@ unsafe impl Send for SendHandle {}
 
 pub struct IpcGuard {
     shutdown: HANDLE,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for IpcGuard {
     fn drop(&mut self) {
-        // 唤醒等待线程让其自行退出并关闭全部句柄。
         unsafe { SetEvent(self.shutdown) };
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        unsafe { CloseHandle(self.shutdown) };
     }
 }
 
@@ -658,11 +472,10 @@ pub fn start_ipc(
     registry: Arc<ToolRegistry>,
     _webview_ready: Arc<AtomicBool>,
 ) -> Result<IpcGuard, Box<dyn std::error::Error>> {
-    // 保留与 Linux 相同的工具路由契约，后续可直接接入 Windows 本地 IPC。
     let _tool_router = (registry, crate::ipc::tool_event);
 
     let mut handles: Vec<HANDLE> = Vec::new();
-    for method in WORKER_FORWARD_METHODS {
+    for (index, method) in WORKER_FORWARD_METHODS.iter().enumerate() {
         let name = worker_event_name(method);
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         if handle.is_null() {
@@ -675,9 +488,13 @@ pub fn start_ipc(
             )
             .into());
         }
+        // 首个命名事件已存在说明已有常驻 Worker 实例在运行，禁止双实例并存争抢事件与配置。
+        if index == 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return Err("another devtools-workerd instance is already running".into());
+        }
         handles.push(handle);
     }
-    // 手动重置的关机事件：Drop 时 SetEvent 一次即可唤醒等待线程退出。
     let shutdown = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if shutdown.is_null() {
         for handle in &handles {
@@ -685,18 +502,21 @@ pub fn start_ipc(
         }
         return Err("failed to create worker shutdown event".into());
     }
-    let mut wait_handles: Vec<SendHandle> = handles.into_iter().map(SendHandle).collect();
-    wait_handles.push(SendHandle(shutdown));
-    let total = wait_handles.len() as u32;
-    thread::spawn(move || {
-        let raw: Vec<HANDLE> = wait_handles.iter().map(|handle| handle.0).collect();
+    let owned_handles: Vec<SendHandle> = handles.into_iter().map(SendHandle).collect();
+    let shutdown_handle = SendHandle(shutdown);
+    let worker = thread::spawn(move || {
+        // 显式按整体捕获 SendHandle，避免 Rust 2021 拆分捕获裸指针字段导致 !Send。
+        let shutdown_handle = shutdown_handle;
+        let mut raw: Vec<HANDLE> = owned_handles.iter().map(|handle| handle.0).collect();
+        raw.push(shutdown_handle.0);
+        let total = raw.len() as u32;
         loop {
             let index = unsafe { WaitForMultipleObjects(total, raw.as_ptr(), 0, WAIT_INFINITE) };
             if !(WAIT_OBJECT_0..WAIT_OBJECT_0 + total).contains(&index) {
                 break;
             }
             let slot = (index - WAIT_OBJECT_0) as usize;
-            if slot == wait_handles.len() - 1 {
+            if slot == owned_handles.len() {
                 break;
             }
             let event = match slot {
@@ -708,11 +528,14 @@ pub fn start_ipc(
                 break;
             }
         }
-        for handle in wait_handles {
+        for handle in owned_handles {
             unsafe { CloseHandle(handle.0) };
         }
     });
-    Ok(IpcGuard { shutdown })
+    Ok(IpcGuard {
+        shutdown,
+        worker: Some(worker),
+    })
 }
 
 pub fn request_existing_worker(method: &str) -> bool {
@@ -725,6 +548,8 @@ pub fn request_existing_worker(method: &str) -> bool {
     if handle.is_null() {
         return false;
     }
+    // 允许已运行的后台 Worker 在收到信号后将快速输入/主窗口置前并获取焦点。
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let signaled = unsafe { SetEvent(handle) } != 0;
     unsafe { CloseHandle(handle) };
     signaled

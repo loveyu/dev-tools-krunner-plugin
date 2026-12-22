@@ -40,7 +40,8 @@ const emit = defineEmits<{
 const { locale } = useI18n();
 const isDark = effectiveThemeDark();
 
-// 透明底 + 主题 CSS 变量，让编辑器融入所在面板；必须排在 oneDark 之后才能覆盖其底色。
+// 透明底 + 主题 CSS 变量，让编辑器融入所在面板；CM6 StyleModule 会逆序挂载样式，
+// 因此需将 editorChrome 放在 oneDark 之前以获得更高样式优先级。
 const editorChrome = EditorView.theme({
   '&': {
     backgroundColor: 'transparent',
@@ -90,6 +91,7 @@ function handleInput(value: string): void {
   <div class="code-editor" :style="{ maxHeight: maxHeight, minHeight: minHeight }">
     <Codemirror
       :extensions="extensions"
+      :indent-with-tab="!readonly"
       :model-value="modelValue"
       :placeholder="placeholder"
       :tab-size="2"

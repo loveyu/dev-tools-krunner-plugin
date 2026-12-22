@@ -29,32 +29,7 @@
   text-rendering: optimizelegibility;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --background-color: #111827;
-    --panel-color: rgb(30 41 59 / 88%);
-    --border-color: rgb(226 232 240 / 16%);
-    --muted-color: #94a3b8;
-    --key-color: #60a5fa;
-    --value-color: #c4b5fd;
-    --checker-color-a: #334155;
-    --checker-color-b: #1e293b;
-    --editor-background: #111827;
-    --editor-surface: #1e293b;
-    --editor-button: #0f172a;
-    --editor-border: #475569;
-    --editor-text: #f8fafc;
-    --editor-muted: #94a3b8;
-    --editor-icon: #94a3b8;
-    --editor-icon-active: #fff;
-    --editor-icon-disabled: #475569;
-
-    color: #e5e7eb;
-    color-scheme: dark;
-  }
-}
-
-:root[data-theme='dark'] {
+@mixin dark-theme-tokens {
   --background-color: #111827;
   --panel-color: rgb(30 41 59 / 88%);
   --border-color: rgb(226 232 240 / 16%);
@@ -75,6 +50,16 @@
 
   color: #e5e7eb;
   color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    @include dark-theme-tokens;
+  }
+}
+
+:root[data-theme='dark'] {
+  @include dark-theme-tokens;
 }
 
 * {

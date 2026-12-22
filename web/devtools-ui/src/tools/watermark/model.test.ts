@@ -89,20 +89,29 @@ describe('createTileOrigins', () => {
     expect(origins.some(({ y }) => y <= -64)).toBe(true);
   });
 
-  it('shifts the whole grid by the given offset', () => {
-    const base = createTileOrigins(100, 80, 20, 10, 5, 5, 0, 0);
+  it('shifts the whole grid by the given offset and wraps large offsets seamlessly', () => {
     const shifted = createTileOrigins(100, 80, 20, 10, 5, 5, 13, -7);
-    const first = base[0];
-    expect(first).toEqual({ x: -100, y: -90 });
-    expect(shifted[0]).toEqual({ x: -87, y: -97 });
     expect(shifted.some(({ x, y }) => x === 13 && y === -7)).toBe(true);
+    const largeOffset = createTileOrigins(100, 80, 20, 10, 5, 5, 1000, -1000);
+    // 即使偏移高达 ±1000，整张画布的四个象限也必须完整铺满，不能出现大块空白。
+    expect(largeOffset.some(({ x }) => x <= -64)).toBe(true);
+    expect(largeOffset.some(({ x }) => x >= 64)).toBe(true);
+    expect(largeOffset.some(({ y }) => y <= -64)).toBe(true);
+    expect(largeOffset.some(({ y }) => y >= 64)).toBe(true);
   });
 
-  it('clamps non-positive tile steps instead of looping forever', () => {
+  it('bounds tile count and clamps extreme negative gaps to safe steps', () => {
     const collapsed = createTileOrigins(100, 80, 20, 10, -1000, -1000, 0, 0);
     expect(collapsed.length).toBeGreaterThan(0);
-    // 步长被钳到 1 px，所有原点仍然有限。
+    expect(collapsed.length).toBeLessThanOrEqual(4000);
     expect(collapsed.every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y))).toBe(true);
+
+    const hugeCanvas = createTileOrigins(6000, 4000, 100, 50, -80, -80, 0, 0);
+    expect(hugeCanvas.length).toBeLessThanOrEqual(4000);
+    // 降密后仍必须完整覆盖旋转半径底部，不能中途硬截断留白。
+    const expectedRadius = Math.ceil(Math.hypot(6000, 4000) / 2);
+    expect(hugeCanvas.some(({ x }) => x >= expectedRadius)).toBe(true);
+    expect(hugeCanvas.some(({ y }) => y >= expectedRadius)).toBe(true);
   });
 
   it('rejects invalid dimensions and layout values', () => {

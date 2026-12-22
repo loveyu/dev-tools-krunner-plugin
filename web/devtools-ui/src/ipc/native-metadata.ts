@@ -1,13 +1,7 @@
-import { postRequest } from './bridge';
+import { createNativeChannel } from './native-channel';
 import type { MetadataProcessResultDetail } from './types';
 import type { MetadataDocument } from '../tools/metadata/types';
 import type { PreparedImage } from '../tools/media/types';
-
-type PendingRequest = {
-  readonly resolve: (value: MetadataDocument) => void;
-  readonly reject: (reason: Error) => void;
-  readonly timeout: number;
-};
 
 /** 用户主动取消（关闭文件选择框）；调用方应静默处理而不是报错。 */
 export class MetadataCancelledError extends Error {
@@ -16,17 +10,28 @@ export class MetadataCancelledError extends Error {
   }
 }
 
-const pending = new Map<string, PendingRequest>();
-let nextRequestId = 0;
-
-window.addEventListener('devtools:metadata-process-result', handleMetadataResult);
+const metadataChannel = createNativeChannel<MetadataProcessResultDetail, MetadataDocument>({
+  eventName: 'devtools:metadata-process-result',
+  idPrefix: 'metadata',
+  timeoutMs: 45_000,
+  timeoutErrorKey: 'ipc.errors.metadataTimeout',
+  unavailableErrorKey: 'ipc.errors.metadataUnavailable',
+  isDetail: isMetadataResult,
+  handleDetail(detail, resolve, reject) {
+    if (detail.cancelled) reject(new MetadataCancelledError());
+    else if (detail.error !== null) reject(new Error(detail.error));
+    else if (detail.result !== null) resolve(detail.result);
+    else reject(new Error('ipc.errors.metadataEmptyResult'));
+  },
+});
 
 export function pickAndReadMetadata(): Promise<MetadataDocument> {
-  return executeMetadataRequest((requestId) => ({ type: 'metadataPick', requestId }));
+  // 文件选择弹窗停留在用户操作阶段，不施加 45 秒短超时；解析阶段的 30 秒超时由 Rust 后端保障。
+  return metadataChannel.send((requestId) => ({ type: 'metadataPick', requestId }), null);
 }
 
 export function readImageMetadata(image: PreparedImage): Promise<MetadataDocument> {
-  return executeMetadataRequest((requestId) => ({
+  return metadataChannel.send((requestId) => ({
     type: 'metadataImage',
     requestId,
     imageBase64: image.imageBase64,
@@ -34,42 +39,14 @@ export function readImageMetadata(image: PreparedImage): Promise<MetadataDocumen
   }));
 }
 
-function executeMetadataRequest(
-  createRequest: (requestId: string) =>
-    | { readonly type: 'metadataPick'; readonly requestId: string }
-    | {
-        readonly type: 'metadataImage';
-        readonly requestId: string;
-        readonly imageBase64: string;
-        readonly mimeType: string;
-      },
-): Promise<MetadataDocument> {
-  return new Promise((resolve, reject) => {
-    const requestId = `metadata-${String(nextRequestId)}`;
-    nextRequestId += 1;
-    const timeout = window.setTimeout(() => {
-      pending.delete(requestId);
-      reject(new Error('ipc.errors.metadataTimeout'));
-    }, 45_000);
-    pending.set(requestId, { resolve, reject, timeout });
-    if (!postRequest(createRequest(requestId))) {
-      window.clearTimeout(timeout);
-      pending.delete(requestId);
-      reject(new Error('ipc.errors.metadataUnavailable'));
-    }
-  });
-}
-
-function handleMetadataResult(event: Event): void {
-  if (!(event instanceof CustomEvent) || !isMetadataResult(event.detail)) return;
-  const request = pending.get(event.detail.requestId);
-  if (request === undefined) return;
-  window.clearTimeout(request.timeout);
-  pending.delete(event.detail.requestId);
-  if (event.detail.cancelled) request.reject(new MetadataCancelledError());
-  else if (event.detail.error !== null) request.reject(new Error(event.detail.error));
-  else if (event.detail.result !== null) request.resolve(event.detail.result);
-  else request.reject(new Error('ipc.errors.metadataEmptyResult'));
+function isMetadataDocument(value: unknown): value is MetadataDocument {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate['fileName'] === 'string' &&
+    (candidate['backend'] === 'builtin' || candidate['backend'] === 'external') &&
+    Array.isArray(candidate['fields'])
+  );
 }
 
 function isMetadataResult(detail: unknown): detail is MetadataProcessResultDetail {
@@ -77,7 +54,7 @@ function isMetadataResult(detail: unknown): detail is MetadataProcessResultDetai
   const candidate = detail as Record<string, unknown>;
   return (
     typeof candidate['requestId'] === 'string' &&
-    (candidate['result'] === null || typeof candidate['result'] === 'object') &&
+    (candidate['result'] === null || isMetadataDocument(candidate['result'])) &&
     (candidate['error'] === null || typeof candidate['error'] === 'string') &&
     typeof candidate['cancelled'] === 'boolean'
   );

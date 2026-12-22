@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 
-use devtools_core::Settings;
+use devtools_core::{InputMethodOption, Settings};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 
@@ -17,12 +18,40 @@ use crate::registry::ToolRegistry;
 use crate::settings::SettingsStore;
 use crate::window_manager::WindowManager;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutApplyMode {
+    Startup,
+    UserUpdate,
+    Rollback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutTarget {
+    global_shortcut_enabled: bool,
+    global_shortcut: String,
+    quick_input_enabled: bool,
+    quick_input_shortcut: String,
+}
+
+impl ShortcutTarget {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            global_shortcut_enabled: settings.global_shortcut_enabled,
+            global_shortcut: settings.global_shortcut.clone(),
+            quick_input_enabled: settings.quick_input_enabled,
+            quick_input_shortcut: settings.quick_input_shortcut.clone(),
+        }
+    }
+}
+
 /// 应用层事件不携带任何平台实现类型。
 pub enum UserEvent {
     OpenLauncher,
     OpenQuickInput,
     QuickInputSubmitted {
         text: String,
+        /// Linux/Windows 原生窗口在隐藏前持焦点时已写入剪贴板，避免隐藏失焦后重复覆盖。
+        already_copied: bool,
     },
     OpenJson(String),
     OpenConvert(String),
@@ -38,18 +67,28 @@ pub enum UserEvent {
     WebMessage(String),
     NativeConversionFinished(NativeConversionResult),
     MediaProcessingFinished(MediaProcessingResult),
+    MetadataPathPicked {
+        request_id: String,
+        path: Option<PathBuf>,
+    },
     MetadataProcessingFinished(MetadataProcessingResult),
     ColorPickingFinished(crate::ColorPickResult),
-    /// 后台快捷键注册的结果；授权弹窗可能让注册耗时长达 60s，故经事件回传。
+    /// 后台刷新到的桌面输入法列表；仅在列表实际变化时推送前端，避免阻塞主事件循环。
+    InputMethodsRefreshed(Vec<InputMethodOption>),
+    /// 后台快捷键注册的结果；携带代次防止过时回调覆写较新的设置状态。
     ShortcutApplied {
+        generation: u64,
         next: Box<Settings>,
         result: Result<(), String>,
-        /// 启动路径：成功无需持久化（设置本就来自磁盘），失败仅内存禁用；
-        /// 设置更新路径：成功才持久化，失败保持原设置并回显错误。
-        from_startup: bool,
+        mode: ShortcutApplyMode,
     },
     Restart,
     Quit,
+}
+
+enum SettingsUpdateOutcome {
+    Committed(Settings),
+    PendingShortcut { committed_base: Option<Settings> },
 }
 
 /// Worker 生命周期与业务事件的统一编排入口。
@@ -85,9 +124,31 @@ impl Application {
             eprintln!("devtools-workerd: failed to sync autostart entry: {error}");
         }
 
-        let native_converter = NativeConverter::start(proxy.clone());
-        let media_processor = MediaProcessor::start(proxy.clone());
-        let metadata_processor = MetadataProcessor::start(proxy.clone());
+        // 并行启动三组外部工具探测与输入法列表探测，避免启动阶段串行等待子进程阻塞 D-Bus 注册。
+        let (native_converter, media_processor, metadata_processor, mut input_methods) =
+            thread::scope(|scope| {
+                let converter_proxy = proxy.clone();
+                let media_proxy = proxy.clone();
+                let metadata_proxy = proxy.clone();
+                let converter_task = scope.spawn(move || NativeConverter::start(converter_proxy));
+                let media_task = scope.spawn(move || MediaProcessor::start(media_proxy));
+                let metadata_task = scope.spawn(move || MetadataProcessor::start(metadata_proxy));
+                let im_task = scope.spawn(platform::available_input_methods);
+                (
+                    converter_task
+                        .join()
+                        .expect("native converter startup probe should not panic"),
+                    media_task
+                        .join()
+                        .expect("media processor startup probe should not panic"),
+                    metadata_task
+                        .join()
+                        .expect("metadata processor startup probe should not panic"),
+                    im_task
+                        .join()
+                        .expect("input method startup probe should not panic"),
+                )
+            });
         let history_store = HistoryStore::from_environment()?;
         let windows = WindowManager::new(
             &event_loop,
@@ -96,6 +157,7 @@ impl Application {
             native_converter.capabilities().clone(),
             media_processor.capabilities().clone(),
             metadata_processor.capabilities().clone(),
+            input_methods.clone(),
             history_store.load(),
         )?;
         let mut tray = TrayManager::new(proxy.clone());
@@ -105,26 +167,45 @@ impl Application {
             current_settings.show_tray = false;
         }
 
-        let shortcut = ShortcutManager::new(proxy.clone())?;
-        // 注册可能等待 KDE 授权弹窗（上限 60s），改为后台执行，结果经
-        // ShortcutApplied 事件回传；校验失败在启动期同步禁用并继续。
+        let mut shortcut = ShortcutManager::new(proxy.clone())?;
+        let mut shortcut_generation: u64 = 0;
+        let mut pending_shortcut_target: Option<ShortcutTarget> = None;
+        let mut stale_shortcut_bound = false;
+        let mut metadata_pick_active = false;
+        let mut color_pick_active = false;
         if let Err(error) = shortcut.validate(&current_settings) {
             eprintln!("devtools-workerd: invalid global shortcut settings: {error}");
             current_settings.global_shortcut_enabled = false;
             current_settings.quick_input_enabled = false;
-        } else if let Err(error) =
-            submit_shortcut_apply(&shortcut, proxy.clone(), current_settings.clone(), true)
-        {
-            eprintln!("devtools-workerd: failed to schedule global shortcut registration: {error}");
+        } else {
+            shortcut_generation = shortcut_generation.wrapping_add(1);
+            pending_shortcut_target = Some(ShortcutTarget::from_settings(&current_settings));
+            if let Err(error) = submit_shortcut_apply(
+                &mut shortcut,
+                proxy.clone(),
+                shortcut_generation,
+                current_settings.clone(),
+                ShortcutApplyMode::Startup,
+            ) {
+                pending_shortcut_target = None;
+                eprintln!(
+                    "devtools-workerd: failed to schedule global shortcut registration: {error}"
+                );
+            }
         }
 
         let registry = Arc::new(ToolRegistry::standard());
         let webview_ready = Arc::new(AtomicBool::new(false));
-        let ipc_guard = platform::start_ipc(proxy.clone(), registry, Arc::clone(&webview_ready))?;
+        let input_methods_refreshing = Arc::new(AtomicBool::new(false));
+        let mut ipc_guard = Some(platform::start_ipc(
+            proxy.clone(),
+            registry,
+            Arc::clone(&webview_ready),
+        )?);
         eprintln!("devtools-workerd: ready");
 
         if open_settings {
-            windows.open_settings(current_settings.clone());
+            windows.open_settings(current_settings.clone(), &input_methods);
         }
         if open_launcher {
             windows.open_launcher();
@@ -142,13 +223,18 @@ impl Application {
                 Event::UserEvent(UserEvent::OpenQuickInput) => {
                     windows.open_quick_input(&current_settings)
                 }
-                Event::UserEvent(UserEvent::QuickInputSubmitted { text }) => {
+                Event::UserEvent(UserEvent::QuickInputSubmitted {
+                    text,
+                    already_copied,
+                }) => {
                     eprintln!("devtools-workerd: native quick input submitted");
                     if let Err(error) = history_store.append(&text) {
                         eprintln!("devtools-workerd: failed to save quick input history: {error}");
                     }
-                    if let Err(error) = windows.copy_to_clipboard(&text) {
-                        eprintln!("devtools-workerd: failed to copy quick input: {error}");
+                    if !already_copied {
+                        if let Err(error) = windows.copy_to_clipboard(&text) {
+                            eprintln!("devtools-workerd: failed to copy quick input: {error}");
+                        }
                     }
                 }
                 Event::UserEvent(UserEvent::OpenJson(payload)) => windows.open_json(&payload),
@@ -162,12 +248,14 @@ impl Application {
                 Event::UserEvent(UserEvent::OpenMetadata) => windows.open_metadata(),
                 Event::UserEvent(UserEvent::OpenColor) => windows.open_color(),
                 Event::UserEvent(UserEvent::OpenSettings) => {
-                    windows.open_settings(current_settings.clone())
+                    windows.open_settings(current_settings.clone(), &input_methods);
+                    refresh_input_methods_async(&proxy, &input_methods_refreshing);
                 }
                 Event::UserEvent(UserEvent::WebMessage(payload)) => {
                     match parse_web_request(&payload) {
                         Ok(WebRequest::FrontendReady) => {
                             webview_ready.store(true, Ordering::Release);
+                            windows.mark_frontend_ready();
                         }
                         Ok(WebRequest::ClipboardWrite { text }) => {
                             if let Err(error) = windows.copy_to_clipboard(&text) {
@@ -216,20 +304,28 @@ impl Application {
                             }
                         }
                         Ok(WebRequest::MetadataPick { request_id }) => {
-                            if let Some(path) = platform::pick_metadata_path() {
-                                if let Err(error) = metadata_processor.submit(
-                                    request_id.clone(),
-                                    path,
-                                    current_settings.metadata_backend,
-                                ) {
-                                    windows.send_metadata_processing_result(
-                                        &MetadataProcessingResult::error(request_id, error),
-                                    );
-                                }
-                            } else {
+                            if metadata_pick_active {
                                 windows.send_metadata_processing_result(
                                     &MetadataProcessingResult::cancelled(request_id),
                                 );
+                            } else {
+                                metadata_pick_active = true;
+                                // 将原生文件选择对话框放到后台线程执行，并用 catch_unwind 保证异常必回包。
+                                let pick_proxy = proxy.clone();
+                                thread::spawn(move || {
+                                    let path =
+                                        std::panic::catch_unwind(platform::pick_metadata_path)
+                                            .unwrap_or_else(|_| {
+                                                eprintln!(
+                                                "devtools-workerd: metadata file dialog panicked"
+                                            );
+                                                None
+                                            });
+                                    let _ = pick_proxy.send_event(UserEvent::MetadataPathPicked {
+                                        request_id,
+                                        path,
+                                    });
+                                });
                             }
                         }
                         Ok(WebRequest::MetadataImage {
@@ -249,11 +345,19 @@ impl Application {
                             }
                         }
                         Ok(WebRequest::ColorPick { request_id }) => {
-                            windows.hide();
-                            platform::start_screen_color_picker(request_id, proxy.clone());
+                            if color_pick_active {
+                                windows.send_color_pick_result(&crate::ColorPickResult::cancelled(
+                                    request_id,
+                                ));
+                            } else {
+                                color_pick_active = true;
+                                windows.hide();
+                                platform::start_screen_color_picker(request_id, proxy.clone());
+                            }
                         }
                         Ok(WebRequest::SettingsGet) => {
-                            windows.send_settings(current_settings.clone(), None);
+                            windows.send_settings(current_settings.clone(), None, &input_methods);
+                            refresh_input_methods_async(&proxy, &input_methods_refreshing);
                         }
                         Ok(WebRequest::WindowHide) => windows.hide(),
                         Ok(WebRequest::SettingsUpdate { settings: next }) => {
@@ -261,18 +365,42 @@ impl Application {
                                 &store,
                                 &executable,
                                 &mut tray,
-                                &shortcut,
+                                &mut shortcut,
                                 &proxy,
+                                &mut shortcut_generation,
+                                &mut pending_shortcut_target,
                                 &current_settings,
                                 next,
                             ) {
-                                Ok(()) => { /* 涉及快捷键时由 ShortcutApplied 事件收尾 */
+                                Ok(SettingsUpdateOutcome::Committed(committed)) => {
+                                    // 非快捷键设置同步落盘后必须立即刷新内存态并回推前端，
+                                    // 清除旧错误并让元数据/快速输入等模块立刻生效。
+                                    current_settings = committed;
+                                    windows.send_settings(
+                                        current_settings.clone(),
+                                        None,
+                                        &input_methods,
+                                    );
+                                }
+                                Ok(SettingsUpdateOutcome::PendingShortcut { committed_base }) => {
+                                    if let Some(committed) = committed_base {
+                                        current_settings = committed;
+                                        windows.send_settings(
+                                            current_settings.clone(),
+                                            None,
+                                            &input_methods,
+                                        );
+                                    }
                                 }
                                 Err(error) => {
                                     eprintln!(
                                         "devtools-workerd: failed to update settings: {error}"
                                     );
-                                    windows.send_settings(current_settings.clone(), Some(&error));
+                                    windows.send_settings(
+                                        current_settings.clone(),
+                                        Some(&error),
+                                        &input_methods,
+                                    );
                                 }
                             }
                         }
@@ -287,51 +415,176 @@ impl Application {
                 Event::UserEvent(UserEvent::MediaProcessingFinished(result)) => {
                     windows.send_media_processing_result(&result);
                 }
+                Event::UserEvent(UserEvent::MetadataPathPicked { request_id, path }) => {
+                    metadata_pick_active = false;
+                    if let Some(path) = path {
+                        if let Err(error) = metadata_processor.submit(
+                            request_id.clone(),
+                            path,
+                            current_settings.metadata_backend,
+                        ) {
+                            windows.send_metadata_processing_result(
+                                &MetadataProcessingResult::error(request_id, error),
+                            );
+                        }
+                    } else {
+                        windows.send_metadata_processing_result(
+                            &MetadataProcessingResult::cancelled(request_id),
+                        );
+                    }
+                }
                 Event::UserEvent(UserEvent::MetadataProcessingFinished(result)) => {
                     windows.send_metadata_processing_result(&result);
                 }
                 Event::UserEvent(UserEvent::ColorPickingFinished(result)) => {
+                    color_pick_active = false;
                     windows.restore();
                     windows.send_color_pick_result(&result);
                 }
+                Event::UserEvent(UserEvent::InputMethodsRefreshed(refreshed)) => {
+                    if refreshed != input_methods {
+                        input_methods = refreshed;
+                        windows.send_settings(current_settings.clone(), None, &input_methods);
+                    }
+                }
                 Event::UserEvent(UserEvent::ShortcutApplied {
+                    generation,
                     next,
                     result,
-                    from_startup,
-                }) => match result {
-                    Ok(()) if !from_startup => {
-                        // 快捷键注册成功才持久化；previous 取当前内存值，
-                        // 排队期间的多次更新也能得到正确的 autostart 差量。
-                        let previous = current_settings.clone();
-                        match commit_settings(&store, &executable, &mut tray, &previous, &next) {
-                            Ok(()) => {
-                                current_settings = *next;
-                                windows.send_settings(current_settings.clone(), None);
-                            }
-                            Err(error) => {
-                                eprintln!("devtools-workerd: failed to update settings: {error}");
-                                windows.send_settings(current_settings.clone(), Some(&error));
+                    mode,
+                }) => {
+                    if generation != shortcut_generation {
+                        if result.is_ok() {
+                            if pending_shortcut_target.is_some() {
+                                // 记录过期代次已在底层生效：若最新在途绑定最终失败，需触发 Rollback 收敛回 current_settings。
+                                stale_shortcut_bound = true;
+                            } else if shortcuts_differ(&current_settings, &next) {
+                                shortcut.record_outcome(&next, false);
+                                shortcut_generation = shortcut_generation.wrapping_add(1);
+                                pending_shortcut_target =
+                                    Some(ShortcutTarget::from_settings(&current_settings));
+                                let _ = submit_shortcut_apply(
+                                    &mut shortcut,
+                                    proxy.clone(),
+                                    shortcut_generation,
+                                    current_settings.clone(),
+                                    ShortcutApplyMode::Rollback,
+                                );
                             }
                         }
+                        return;
                     }
-                    Ok(()) => { /* 启动注册成功：设置本就来自磁盘，无需持久化 */
-                    }
-                    Err(error) => {
-                        eprintln!("devtools-workerd: failed to register global shortcut: {error}");
-                        if from_startup {
-                            // 启动失败仅禁用内存态，磁盘不动，下次启动重试。
+                    pending_shortcut_target = None;
+                    match (mode, result) {
+                        (ShortcutApplyMode::UserUpdate, Ok(())) => {
+                            stale_shortcut_bound = false;
+                            let previous = current_settings.clone();
+                            let merged = merge_shortcut_fields(&previous, &next);
+                            shortcut.record_outcome(&merged, true);
+                            match commit_settings(
+                                &store,
+                                &executable,
+                                &mut tray,
+                                &previous,
+                                &merged,
+                            ) {
+                                Ok(()) => {
+                                    current_settings = merged;
+                                    windows.send_settings(
+                                        current_settings.clone(),
+                                        None,
+                                        &input_methods,
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "devtools-workerd: failed to update settings: {error}"
+                                    );
+                                    shortcut_generation = shortcut_generation.wrapping_add(1);
+                                    pending_shortcut_target =
+                                        Some(ShortcutTarget::from_settings(&previous));
+                                    let _ = submit_shortcut_apply(
+                                        &mut shortcut,
+                                        proxy.clone(),
+                                        shortcut_generation,
+                                        previous,
+                                        ShortcutApplyMode::Rollback,
+                                    );
+                                    windows.send_settings(
+                                        current_settings.clone(),
+                                        Some(&error),
+                                        &input_methods,
+                                    );
+                                }
+                            }
+                        }
+                        (ShortcutApplyMode::Startup | ShortcutApplyMode::Rollback, Ok(())) => {
+                            stale_shortcut_bound = false;
+                            shortcut.record_outcome(&next, true);
+                        }
+                        (ShortcutApplyMode::Startup, Err(error)) => {
+                            stale_shortcut_bound = false;
+                            shortcut.record_outcome(&next, false);
+                            eprintln!(
+                                "devtools-workerd: failed to register global shortcut: {error}"
+                            );
                             current_settings.global_shortcut_enabled = false;
                             current_settings.quick_input_enabled = false;
+                            windows.send_settings(
+                                current_settings.clone(),
+                                Some(&error),
+                                &input_methods,
+                            );
                         }
-                        windows.send_settings(current_settings.clone(), Some(&error));
+                        (ShortcutApplyMode::UserUpdate, Err(error)) => {
+                            shortcut.record_outcome(&next, false);
+                            eprintln!(
+                                "devtools-workerd: failed to register global shortcut: {error}"
+                            );
+                            if stale_shortcut_bound {
+                                stale_shortcut_bound = false;
+                                shortcut_generation = shortcut_generation.wrapping_add(1);
+                                pending_shortcut_target =
+                                    Some(ShortcutTarget::from_settings(&current_settings));
+                                let _ = submit_shortcut_apply(
+                                    &mut shortcut,
+                                    proxy.clone(),
+                                    shortcut_generation,
+                                    current_settings.clone(),
+                                    ShortcutApplyMode::Rollback,
+                                );
+                            }
+                            windows.send_settings(
+                                current_settings.clone(),
+                                Some(&error),
+                                &input_methods,
+                            );
+                        }
+                        (ShortcutApplyMode::Rollback, Err(error)) => {
+                            stale_shortcut_bound = false;
+                            shortcut.record_outcome(&next, false);
+                            eprintln!(
+                                "devtools-workerd: failed to rollback global shortcut: {error}"
+                            );
+                            windows.send_settings(
+                                current_settings.clone(),
+                                Some(&error),
+                                &input_methods,
+                            );
+                        }
                     }
-                },
+                }
                 Event::UserEvent(UserEvent::Restart) => {
+                    shortcut.unregister_all();
                     tray.shutdown();
+                    // Windows 重启不走 exec()，必须先 drop IpcGuard 释放命名事件，避免新进程命中 ERROR_ALREADY_EXISTS 退出。
+                    ipc_guard.take();
                     platform::restart(&executable);
                 }
                 Event::UserEvent(UserEvent::Quit) => {
+                    shortcut.unregister_all();
                     tray.shutdown();
+                    ipc_guard.take();
                     std::process::exit(0);
                 }
                 Event::WindowEvent {
@@ -345,44 +598,103 @@ impl Application {
     }
 }
 
-/// 处理设置更新：快捷键有变化时先排队后台注册（注册成功经事件收尾），
-/// 其余直接同步提交。校验失败立即返回错误，不产生任何副作用。
+/// 处理设置更新：先分离并同步提交非快捷键字段差异；若快捷键有变化且与当前在途目标不同，
+/// 再排队快捷键注册，彻底避免等待 Wayland 授权期间修改主题/语言/后端被丢弃或触发二次授权弹窗。
+#[allow(clippy::too_many_arguments)]
 fn schedule_settings_update(
     store: &SettingsStore,
     executable: &Path,
     tray: &mut TrayManager,
-    shortcut: &ShortcutManager,
+    shortcut: &mut ShortcutManager,
     proxy: &EventLoopProxy<UserEvent>,
+    shortcut_generation: &mut u64,
+    pending_shortcut_target: &mut Option<ShortcutTarget>,
     previous: &Settings,
     next: Settings,
-) -> Result<(), String> {
+) -> Result<SettingsUpdateOutcome, String> {
     validate_settings(&next)?;
-    if shortcuts_differ(previous, &next) {
-        return submit_shortcut_apply(shortcut, proxy.clone(), next, false);
+    let requested_target = ShortcutTarget::from_settings(&next);
+    let cancels_pending_shortcut = pending_shortcut_target
+        .as_ref()
+        .is_some_and(|pending| *pending != requested_target);
+    if shortcuts_differ(previous, &next) || cancels_pending_shortcut {
+        shortcut.validate(&next)?;
+        let non_shortcut_next = merge_shortcut_fields(&next, previous);
+        let committed_base = if non_shortcut_next != *previous {
+            commit_settings(store, executable, tray, previous, &non_shortcut_next)?;
+            Some(non_shortcut_next)
+        } else {
+            None
+        };
+        if pending_shortcut_target.as_ref() == Some(&requested_target) {
+            return Ok(SettingsUpdateOutcome::PendingShortcut { committed_base });
+        }
+        *shortcut_generation = shortcut_generation.wrapping_add(1);
+        *pending_shortcut_target = Some(requested_target);
+        if let Err(error) = submit_shortcut_apply(
+            shortcut,
+            proxy.clone(),
+            *shortcut_generation,
+            next,
+            ShortcutApplyMode::UserUpdate,
+        ) {
+            *pending_shortcut_target = None;
+            return Err(error);
+        }
+        return Ok(SettingsUpdateOutcome::PendingShortcut { committed_base });
     }
     commit_settings(store, executable, tray, previous, &next)?;
-    Ok(())
+    Ok(SettingsUpdateOutcome::Committed(next))
 }
 
-/// 提交一次后台快捷键注册，结果经用户事件回传。
+/// 提交一次快捷键注册，结果经用户事件回传。
+fn refresh_input_methods_async(proxy: &EventLoopProxy<UserEvent>, in_flight: &Arc<AtomicBool>) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let proxy = proxy.clone();
+    let guard_flag = Arc::clone(in_flight);
+    thread::spawn(move || {
+        let refreshed = std::panic::catch_unwind(platform::available_input_methods);
+        guard_flag.store(false, Ordering::Release);
+        if let Ok(options) = refreshed {
+            let _ = proxy.send_event(UserEvent::InputMethodsRefreshed(options));
+        }
+    });
+}
+
 fn submit_shortcut_apply(
-    shortcut: &ShortcutManager,
+    shortcut: &mut ShortcutManager,
     proxy: EventLoopProxy<UserEvent>,
+    generation: u64,
     next: Settings,
-    from_startup: bool,
+    mode: ShortcutApplyMode,
 ) -> Result<(), String> {
     let next = Box::new(next);
     let snapshot = (*next).clone();
     shortcut.apply_async(snapshot, move |result| {
         let _ = proxy.send_event(UserEvent::ShortcutApplied {
+            generation,
             next,
             result,
-            from_startup,
+            mode,
         });
     })
 }
 
-/// 完成设置持久化与托盘同步；不涉及快捷键（注册在 worker 线程）。
+fn merge_shortcut_fields(base: &Settings, source: &Settings) -> Settings {
+    let mut merged = base.clone();
+    merged.global_shortcut_enabled = source.global_shortcut_enabled;
+    merged.global_shortcut = source.global_shortcut.clone();
+    merged.quick_input_enabled = source.quick_input_enabled;
+    merged.quick_input_shortcut = source.quick_input_shortcut.clone();
+    merged
+}
+
+/// 完成设置持久化与托盘同步；不涉及快捷键。
 fn commit_settings(
     store: &SettingsStore,
     executable: &Path,
@@ -394,14 +706,13 @@ fn commit_settings(
         .apply(previous, next, executable)
         .map_err(|error| error.to_string())?;
     if let Err(error) = tray.set_visible(next.show_tray, next.language) {
-        // 托盘失败仅回滚持久化设置；快捷键注册独立于本函数，不受影响。
         let _ = store.apply(next, previous, executable);
         return Err(error.to_string());
     }
     Ok(())
 }
 
-/// 快捷键相关字段是否有变化；变化时注册须经 worker 线程（可能等待授权弹窗）。
+/// 快捷键相关字段是否有变化。
 fn shortcuts_differ(previous: &Settings, next: &Settings) -> bool {
     previous.global_shortcut_enabled != next.global_shortcut_enabled
         || previous.global_shortcut != next.global_shortcut
@@ -415,6 +726,10 @@ fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if !(40..=240).contains(&settings.quick_input_height) {
         return Err("quick input height must be between 40 and 240".to_owned());
+    }
+    let im = settings.quick_input_im.trim();
+    if im.len() > 64 || im.starts_with('-') || im.chars().any(|ch| ch.is_control()) {
+        return Err("quick input method name is invalid".to_owned());
     }
     Ok(())
 }
@@ -439,5 +754,29 @@ mod tests {
             validate_settings(&settings).expect_err("过大高度应拒绝"),
             "quick input height must be between 40 and 240"
         );
+    }
+
+    #[test]
+    fn merges_only_shortcut_fields_preserving_concurrent_changes() {
+        let base = Settings {
+            show_tray: false,
+            quick_input_width: 720,
+            ..Settings::default()
+        };
+        let source = Settings {
+            global_shortcut_enabled: true,
+            global_shortcut: "Ctrl+Alt+KeyK".to_owned(),
+            quick_input_enabled: true,
+            quick_input_shortcut: "Ctrl+Alt+KeyQ".to_owned(),
+            ..Settings::default()
+        };
+
+        let merged = merge_shortcut_fields(&base, &source);
+        assert!(!merged.show_tray);
+        assert_eq!(merged.quick_input_width, 720);
+        assert!(merged.global_shortcut_enabled);
+        assert_eq!(merged.global_shortcut, "Ctrl+Alt+KeyK");
+        assert!(merged.quick_input_enabled);
+        assert_eq!(merged.quick_input_shortcut, "Ctrl+Alt+KeyQ");
     }
 }
